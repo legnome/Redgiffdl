@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <color name="icon_background">#000000</color>
     <color name="brand">#E5243B</color>
     <color name="brand_dark">#B01A2D</color>
     <color name="ok">#2E7D32</color>

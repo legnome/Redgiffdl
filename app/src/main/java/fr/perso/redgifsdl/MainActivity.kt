@@ -66,9 +66,11 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.libraryButton).setOnClickListener {
             startActivity(Intent(this, LibraryActivity::class.java))
         }
-        // Raccourcis vers les applis vidéo : pages intégrées à venir
+        // Raccourcis vers les applis vidéo : YouTube intégré, les autres à venir
+        findViewById<View>(R.id.appYoutube).setOnClickListener {
+            startActivity(Intent(this, YoutubeActivity::class.java))
+        }
         mapOf(
-            R.id.appYoutube to "YouTube",
             R.id.appTiktok to "TikTok",
             R.id.appTwitter to "X / Twitter",
             R.id.appReddit to "Reddit",
@@ -99,6 +101,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (Lock.guard(this)) return
         DownloadState.observer = { render() }
         render()
         refreshLibrarySize()

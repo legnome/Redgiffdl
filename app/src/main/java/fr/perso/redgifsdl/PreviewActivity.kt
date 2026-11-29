@@ -103,6 +103,11 @@ class PreviewActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        Lock.guard(this)
+    }
+
     override fun onDestroy() {
         worker.shutdownNow()
         super.onDestroy()

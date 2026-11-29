@@ -87,7 +87,7 @@ class PlayerActivity : Activity() {
                 videoView.seekTo(resumePosition)
                 resumePosition = 0
             }
-            videoView.start()
+            if (Lock.unlocked) videoView.start()
         }
         videoView.setOnErrorListener { _, _, _ ->
             Toast.makeText(this, "Lecture impossible : ${files[index].name}", Toast.LENGTH_SHORT).show()
@@ -230,7 +230,9 @@ class PlayerActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (Lock.guard(this)) return // pas de lecture (ni de son) derrière l'écran de code
         hideSystemBars()
+        if (videoView.visibility == View.VISIBLE && !videoView.isPlaying) videoView.start()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

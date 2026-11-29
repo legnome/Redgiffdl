@@ -56,6 +56,7 @@ class LibraryActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (Lock.guard(this)) return
         refresh()
     }
 

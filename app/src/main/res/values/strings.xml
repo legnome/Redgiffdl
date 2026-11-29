@@ -16,6 +16,23 @@
     <string name="library">Bibliothèque</string>
     <string name="library_button">Ma bibliothèque</string>
     <string name="apps_title">Applis</string>
+    <string name="yt_search_hint">Rechercher un youtubeur</string>
+    <string name="yt_search">Chercher</string>
+    <string name="yt_favorite">Ajouter à Mes chaînes</string>
+    <string name="yt_latest">Dernières vidéos</string>
+    <string name="yt_no_video">Aucune vidéo récente sur cette chaîne.</string>
+    <string name="yt_dl">DL</string>
+    <string name="lock_ok">Valider</string>
+    <string name="lock_create">Choisis un code</string>
+    <string name="lock_confirm">Confirme le code</string>
+    <string name="lock_create_help">Au moins %1$d chiffres. Il sera demandé à chaque ouverture.\nAprès %2$d erreurs, tout le contenu de l\'appli est effacé.</string>
+    <string name="lock_enter">Code</string>
+    <string name="lock_attempts_left">Code faux. Essais restants : %1$d\n(au dernier échec, tout le contenu est effacé)</string>
+    <string name="lock_too_short">Au moins %1$d chiffres</string>
+    <string name="lock_mismatch">Les deux codes sont différents, recommence</string>
+    <string name="lock_created">Code enregistré</string>
+    <string name="lock_wrong">Code faux</string>
+    <string name="lock_wiped">Trop d\'erreurs : contenu effacé</string>
     <string name="share_download_label">Télécharger (anyDL)</string>
     <string name="share_direct_switch">Partager = télécharger sans ouvrir l\'appli</string>
     <string name="update">⟳ Mettre à jour</string>
