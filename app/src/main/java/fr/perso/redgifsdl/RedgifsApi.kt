@@ -43,6 +43,8 @@ object RedgifsApi {
         val isHd: Boolean,
         val thumbnail: String? = null,
         val durationSec: Int? = null,
+        /** compte RedGIFs qui a publié la vidéo */
+        val userName: String? = null,
     ) {
         /** Nom de fichier d'origine, ex. "RedPossibleYak.mp4". */
         val fileName: String
@@ -133,10 +135,11 @@ object RedgifsApi {
         val thumb = urls.optString("thumbnail").takeIf { it.startsWith("http") }
             ?: urls.optString("poster").takeIf { it.startsWith("http") }
         val dur = gif.optDouble("duration", 0.0).let { Math.round(it).toInt() }.takeIf { it > 0 }
+        val owner = gif.optString("userName").takeIf { it.isNotBlank() }
         return when {
-            preferHd && hd != null -> Media(id, hd, true, thumb, dur)
-            sd != null -> Media(id, sd, false, thumb, dur)
-            hd != null -> Media(id, hd, true, thumb, dur)
+            preferHd && hd != null -> Media(id, hd, true, thumb, dur, owner)
+            sd != null -> Media(id, sd, false, thumb, dur, owner)
+            hd != null -> Media(id, hd, true, thumb, dur, owner)
             else -> null
         }
     }

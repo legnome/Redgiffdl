@@ -56,6 +56,9 @@ object GenericExtractor : Extractor {
     private val PREVIEW_WORDS = Regex(
         """(?i)preview|thumb|teaser|hover|related|recommend|suggest|trailer|rollover|similar|miniature|vignette|\bcard\b|\btile\b|video-?item|\bgrid\b"""
     )
+    private val AD_OR_SOCIAL = Regex(
+        """(?i)doubleclick|googlesyndication|googletagmanager|facebook\.com|twitter\.com|x\.com/|instagram|disqus|recaptcha|adserver|exoclick|juicyads|trafficjunky|/ads?/|banner"""
+    )
     private val PREVIEW_URL = Regex("""(?i)preview|trailer|teaser|/thumbs?/|vthumb|/vp/|_pv\.|-pv\.""")
 
     override fun resolve(url: String): List<Resolved> {
@@ -77,7 +80,7 @@ object GenericExtractor : Extractor {
         return url.replaceFirst(host, "www." + m.groupValues[1])
     }
 
-    private fun resolve(url: String, followRefresh: Boolean): List<Resolved> {
+    private fun resolve(url: String, followRefresh: Boolean, depth: Int = 0): List<Resolved> {
         // 1. Lien direct ?
         val c = Http.openOk(url, mapOf("Accept" to "text/html,application/xhtml+xml,video/*,*/*;q=0.8"))
         val finalUrl: String
@@ -103,6 +106,23 @@ object GenericExtractor : Extractor {
             c.disconnect()
         }
 
+        // Lecture simple du HTML ; si la page n'a pas de vidéo principale, navigateur invisible (JavaScript exécuté)
+        val first = runCatching { analyze(html, finalUrl, followRefresh, emptyList(), depth) }
+        val firstList = first.getOrNull()
+        if (firstList != null && firstList.any { !it.preview }) return firstList
+        val page = WebSniffer.load(finalUrl)
+        if (page != null) {
+            val second = runCatching { analyze(page.html.ifBlank { html }, finalUrl, false, page.urls, depth) }.getOrNull()
+            if (second != null && second.any { !it.preview }) return second
+        }
+        return firstList ?: throw (first.exceptionOrNull() ?: RedgifsApi.ApiException("Aucune vidéo trouvée sur cette page"))
+    }
+
+    /**
+     * Analyse d'une page : vidéos, aperçus, liste de vidéos (page de studio / d'actrice).
+     * [sniffed] : adresses demandées par la page pendant son exécution (navigateur invisible).
+     */
+    internal fun analyze(html: String, finalUrl: String, followRefresh: Boolean, sniffed: List<String>, depth: Int = 0): List<Resolved> {
         val doc = Jsoup.parse(html, finalUrl)
         val pageTitle = meta(doc, "og:title") ?: doc.title().takeIf { it.isNotBlank() }
         val pageThumb = metaUrl(doc, "og:image") ?: metaUrl(doc, "twitter:image")
@@ -178,6 +198,10 @@ object GenericExtractor : Extractor {
         // 6. Adresses brutes dans le code source (y compris échappées en JSON : https:\/\/…, /)
         val unescaped = html.replace("\\u002F", "/").replace("\\u002f", "/").replace("\\u0026", "&").replace("\\/", "/")
         RAW_URL.findAll(unescaped).forEach { add(it.value) }
+        // 6b. Adresses demandées par la page pendant son exécution : mp4 / webm / mov, et un seul flux HLS
+        //     (le premier : la playlist maître, avant les playlists de chaque qualité)
+        sniffed.filter { extOf(it) in VIDEO_EXT && extOf(it) != "m3u8" }.forEach { add(it) }
+        sniffed.firstOrNull { extOf(it) == "m3u8" }?.let { add(it) }
 
         // 7. Lecteurs intégrés de sites pris en charge
         doc.select("iframe[src], embed[src], iframe[data-src]").forEach { el ->
@@ -197,7 +221,29 @@ object GenericExtractor : Extractor {
             }
         }
 
+        if (found.none { !it.value.preview } && fromDelegates.isEmpty() && depth < 1) {
+            // 7a. Page "embed" d'un lecteur intégré (iframe) : la vidéo y est souvent, pas dans la page elle-même
+            val embeds = doc.select("iframe[src], iframe[data-src]").map { it.absUrl("src").ifBlank { it.absUrl("data-src") } }
+                .filter { it.startsWith("http") && !AD_OR_SOCIAL.containsMatchIn(it) && it.substringBefore('#') != finalUrl }
+                .distinct().take(3)
+            for (e in embeds) {
+                val r = runCatching { resolve(e, followRefresh = false, depth = depth + 1) }.getOrNull() ?: continue
+                val main = r.filter { !it.preview }
+                if (main.isNotEmpty()) {
+                    // Titre et miniature de la page d'origine, plus parlants que ceux de la page embed
+                    return main.mapIndexed { i, m ->
+                        Resolved(
+                            m.id, if (main.size == 1) pageTitle ?: m.title else m.title, m.variants, m.availableAt, m.notes,
+                            m.thumbnail ?: pageThumb.takeIf { main.size == 1 }, m.durationSec ?: htmlDuration(html).takeIf { main.size == 1 },
+                            false, m.account, m.pageUrl,
+                        )
+                    }
+                }
+            }
+        }
         if (found.isEmpty() && fromDelegates.isEmpty()) {
+            // 7b. Page de liste (studio, actrice, chaîne) : les vidéos sont des liens vers d'autres pages
+            listing(doc, finalUrl, html)?.let { return it }
             // 8. Redirection <meta http-equiv="refresh" content="0; url=…">
             if (followRefresh) {
                 doc.select("meta[http-equiv~=(?i)refresh]").firstOrNull()?.attr("content")
@@ -233,7 +279,98 @@ object GenericExtractor : Extractor {
                 Resolved(it.id, it.title, it.variants, it.availableAt, it.notes, it.thumbnail, duration, cand.preview)
             }
         }
+        // Rien d'autre que des aperçus de vignettes : probablement une page de liste de vidéos
+        if (items.none { !it.preview } && fromDelegates.isEmpty()) listing(doc, finalUrl, html)?.let { return it }
         return fromDelegates + items
+    }
+
+    // ------------------------------------------------------------------ pages de liste (studio, actrice, chaîne)
+
+    private val VIDEO_PAGE = Regex(
+        """(?i)/(?:videos?|watch|view|v|clips?|scenes?|movies?|porn-video|hd-porn|porn|vid|play)/[^/?#]+|/video-[\w-]+|/[a-z0-9][a-z0-9-]*-\d{4,}/?$|/\d{5,}(?:/|$)"""
+    )
+    private val NOT_VIDEO_PAGE = Regex(
+        """(?i)/(?:studios?|models?|pornstars?|actors?|actress(?:es)?|channels?|categor(?:y|ies)|tags?|search|login|register|users?|creators?|performers?|profile|pages?|upload|contact|dmca|terms|about|privacy)(?:/|$)"""
+    )
+    private val ACCOUNT_PATH = Regex(
+        """(?i)/(?:studios?|models?|pornstars?|actors?|actress(?:es)?|channels?|users?|creators?|performers?|profile|artists?)/([^/?#]+)"""
+    )
+    private val TIME = Regex("""\b(\d{1,2}:\d{2}(?::\d{2})?)\b""")
+
+    /** "/studio/madelaine-rousset" -> "Madelaine Rousset" (compte lu dans l'adresse de la page), sinon null. */
+    fun accountFromUrl(url: String): String? {
+        val path = runCatching { URI(url).path }.getOrNull() ?: return null
+        val slug = ACCOUNT_PATH.find(path)?.groupValues?.get(1)?.takeIf { !it.matches(Regex("""\d+""")) } ?: return null
+        val words = slug.replace(Regex("""[-_+]+"""), " ").replace(Regex("""\s+\d{3,}$"""), "").trim().split(' ').filter { it.isNotEmpty() }
+        if (words.isEmpty()) return null
+        return words.joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+    }
+
+    /** "12:34" / "1:02:05" -> secondes */
+    internal fun clock(text: String): Int? {
+        val parts = TIME.find(text)?.groupValues?.get(1)?.split(':')?.map { it.toIntOrNull() ?: return null } ?: return null
+        return parts.fold(0) { acc, n -> acc * 60 + n }
+    }
+
+    private class Card(val url: String, var title: String?, var thumb: String?, var duration: Int?)
+
+    private fun cards(doc: Document, pageUrl: String): List<Card> {
+        val host = runCatching { URI(pageUrl).host?.removePrefix("www.") }.getOrNull() ?: return emptyList()
+        val out = LinkedHashMap<String, Card>()
+        for (a in doc.select("a[href]")) {
+            val abs = a.absUrl("href").substringBefore('#')
+            if (!abs.startsWith("http") || abs == pageUrl.substringBefore('#')) continue
+            val uri = runCatching { URI(abs) }.getOrNull() ?: continue
+            if (uri.host?.removePrefix("www.") != host) continue
+            val path = uri.path ?: continue
+            if (!VIDEO_PAGE.containsMatchIn(path) || NOT_VIDEO_PAGE.containsMatchIn(path)) continue
+            val img = a.selectFirst("img")
+            val thumb = img?.let { i ->
+                listOf("data-src", "data-original", "data-lazy-src", "data-thumb", "src").firstNotNullOfOrNull { k ->
+                    i.absUrl(k).takeIf { it.startsWith("http") }
+                } ?: i.attr("srcset").substringBefore(' ').takeIf { it.isNotBlank() }?.let { normalize(it, pageUrl) }
+            }
+            val title = (a.attr("title").ifBlank { img?.attr("alt").orEmpty() }.ifBlank { a.text() })
+                .replace(Regex("""\s+"""), " ").trim().takeIf { it.length >= 3 && !TIME.matches(it) }
+            val dur = clock(a.text()) ?: a.parent()?.let { clock(it.text().take(200)) }
+            if (thumb == null && (title == null || title.length < 8)) continue // lien de navigation, pas une vignette
+            val key = abs
+            val c = out[key]
+            if (c == null) {
+                if (out.size < MAX_ITEMS) out[key] = Card(abs, title, thumb, dur)
+            } else {
+                if (c.thumb == null) c.thumb = thumb
+                if (c.title == null || (title != null && title.length > c.title!!.length)) c.title = title ?: c.title
+                if (c.duration == null) c.duration = dur
+            }
+        }
+        return out.values.toList()
+    }
+
+    /**
+     * Page de liste : liens vers des pages de vidéos (miniature, titre, durée). Chaque vidéo est résolue
+     * au moment du téléchargement ([Resolved.pageUrl]). Suit jusqu'à 3 pages suivantes (rel="next").
+     */
+    private fun listing(doc: Document, pageUrl: String, html: String): List<Resolved>? {
+        val all = LinkedHashMap<String, Card>()
+        cards(doc, pageUrl).forEach { all[it.url] = it }
+        var next = doc.selectFirst("a[rel=next], link[rel=next]")?.absUrl("href")?.takeIf { it.startsWith("http") }
+        var pages = 0
+        while (next != null && pages < 3 && all.size < MAX_ITEMS) {
+            val nextHtml = runCatching { Http.getText(next!!, mapOf("Referer" to pageUrl)) }.getOrNull() ?: break
+            val nextDoc = Jsoup.parse(nextHtml, next)
+            cards(nextDoc, next).forEach { if (all.size < MAX_ITEMS) all.putIfAbsent(it.url, it) }
+            next = nextDoc.selectFirst("a[rel=next], link[rel=next]")?.absUrl("href")?.takeIf { it.startsWith("http") && it != next }
+            pages++
+        }
+        if (all.size < 2) return null
+        val account = accountFromUrl(pageUrl)
+        return all.values.map { c ->
+            Resolved(
+                idOf(c.url), c.title ?: fileTitle(c.url), emptyList(), thumbnail = c.thumb, durationSec = c.duration,
+                account = account, pageUrl = c.url,
+            )
+        }
     }
 
     /** Un élément trouvé -> variantes (HLS : qualités de la playlist ; sinon fichier direct). */

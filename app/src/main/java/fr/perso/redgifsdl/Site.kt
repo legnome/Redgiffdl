@@ -2,6 +2,8 @@ package fr.perso.redgifsdl
 
 /** Sites pris en charge. [label] = nom du dossier dans la bibliothèque. */
 enum class Site(val label: String) {
+    /** Dossier « Fav » : comptes (actrices, youtubeurs…) ayant au moins 2 vidéos, tous sites confondus */
+    FAV("Fav"),
     REDGIFS("RedGIFs"),
     XVIDEOS("XVideos"),
     XNXX("XNXX"),

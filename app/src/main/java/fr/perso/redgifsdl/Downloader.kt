@@ -230,6 +230,12 @@ class Downloader(
         } finally {
             conn.disconnect()
         }
+    }.also { rememberAccount(it, Site.REDGIFS, media.userName) }
+
+    /** Retient le compte proposé par le site pour cette vidéo (à valider dans « À classer »). */
+    private fun rememberAccount(file: File, site: Site, account: String?) {
+        if (account.isNullOrBlank()) return
+        LibraryMeta.put(context, Library.keyOf(file.name), site, account, confirmed = false)
     }
 
     // ------------------------------------------------------------ Autres sites
@@ -248,16 +254,23 @@ class Downloader(
 
         val saved = ArrayList<Pair<File, Int?>>()
         val failed = ArrayList<String>()
-        todo.forEachIndexed { index, item ->
-            val name = item.title?.take(50) ?: item.id
+        var alreadyLate = 0
+        todo.forEachIndexed { index, listed ->
+            val name = listed.title?.take(50) ?: listed.id
             val label = (if (todo.size > 1) "${site.label} : ${index + 1}/${todo.size}\n" else "${site.label}\n") + name
             listener.onStatus(label)
             listener.onItem(index, todo.size)
             try {
+                // Élément d'une page de liste : on ouvre sa page pour trouver la vraie vidéo
+                val item = resolveListed(listed, label)
+                if (item.id.lowercase() in Library.existingKeys(context, site, "")) {
+                    alreadyLate++
+                    return@forEachIndexed
+                }
                 saved += fetch(site, item) { f, detail ->
                     listener.onStatus("$label\n$detail")
                     listener.onProgress(f?.let { (index + it) / todo.size })
-                }
+                }.also { rememberAccount(it.first, site, item.account ?: listed.account) }
             } catch (e: Exception) {
                 if (todo.size == 1) throw e
                 failed += "$name : ${describe(e)}"
@@ -273,9 +286,26 @@ class Downloader(
             )
         }
         val sb = StringBuilder("${site.label} : ${saved.size} fichier(s) téléchargé(s)")
-        if (already.isNotEmpty()) sb.append("\n• ").append(already.size).append(" déjà présent(s), ignoré(s)")
+        if (already.size + alreadyLate > 0) sb.append("\n• ").append(already.size + alreadyLate).append(" déjà présent(s), ignoré(s)")
         appendFailures(sb, failed)
         return Outcome(sb.toString(), failed.isEmpty(), "${site.label} : ${saved.size} fichier(s)")
+    }
+
+    /** Élément d'une page de liste (sans fichier connu) : ouvre sa page et renvoie la vidéo trouvée. */
+    private fun resolveListed(item: Resolved, label: String): Resolved {
+        val page = item.pageUrl ?: return item
+        if (item.variants.isNotEmpty()) return item
+        listener.onStatus("$label\nOuverture de la page de la vidéo…")
+        val target = Links.parse(page) as? Links.Target.Page
+            ?: throw RedgifsApi.ApiException("Lien de vidéo non reconnu : $page")
+        val found = RedgifsApi.retrying { Extractors.forSite(target.site).resolve(target.url) }
+        val main = found.firstOrNull { !it.preview && it.variants.isNotEmpty() }
+            ?: throw RedgifsApi.ApiException("Aucune vidéo trouvée sur la page de la vidéo")
+        // Le titre de la liste et le compte lu dans l'adresse de la page de liste restent prioritaires
+        return Resolved(
+            main.id, item.title ?: main.title, main.variants, main.availableAt, main.notes,
+            main.thumbnail ?: item.thumbnail, main.durationSec ?: item.durationSec, false, item.account ?: main.account,
+        )
     }
 
     /** Télécharge un élément selon son plan. @return le fichier et la hauteur choisie (si connue). */

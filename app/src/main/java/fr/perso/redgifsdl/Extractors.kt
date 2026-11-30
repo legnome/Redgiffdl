@@ -22,6 +22,10 @@ class Resolved(
     val durationSec: Int? = null,
     /** probablement un mini-clip d'aperçu (vignette de vidéo associée) et non la vidéo de la page */
     val preview: Boolean = false,
+    /** compte / actrice / youtubeur qui a publié la vidéo, si le site le donne */
+    val account: String? = null,
+    /** page à ouvrir au moment du téléchargement pour trouver la vidéo (élément d'une page de liste) */
+    val pageUrl: String? = null,
 )
 
 /** Durée ISO 8601 ("PT1H2M3S", "PT45.5S") -> secondes. */
@@ -81,6 +85,7 @@ object Extractors {
         Site.YOUTUBE -> YoutubeExtractor
         Site.EPORNER -> EpornerExtractor
         Site.WEB -> GenericExtractor
+        Site.FAV -> throw IllegalArgumentException("Fav n'est pas un site de téléchargement")
         Site.REDGIFS -> throw IllegalArgumentException("RedGIFs passe par RedgifsApi")
     }
 
@@ -133,7 +138,12 @@ object XvideosExtractor : Extractor {
             err("Aucune vidéo trouvée sur la page (vidéo supprimée, privée, ou page de vérification d'âge)")
         }
         val thumb = js(html, "setThumbUrl169") ?: js(html, "setThumbUrl") ?: ogImage(html)
-        return listOf(Resolved(id, title, Extractors.sorted(variants), thumbnail = thumb, durationSec = htmlDuration(html)))
+        return listOf(
+            Resolved(
+                id, title, Extractors.sorted(variants), thumbnail = thumb, durationSec = htmlDuration(html),
+                account = js(html, "setUploaderName")?.ifBlank { null },
+            )
+        )
     }
 }
 
@@ -262,7 +272,10 @@ object TwitterExtractor : Extractor {
 
         val title = listOfNotNull(found.user?.let { "@$it" }, found.text?.take(60)).joinToString(" ").ifBlank { null }
         return found.videos.mapIndexed { i, v ->
-            Resolved(if (found.videos.size > 1) "$id-${i + 1}" else id, title, v.variants, thumbnail = v.thumb, durationSec = v.duration)
+            Resolved(
+                if (found.videos.size > 1) "$id-${i + 1}" else id, title, v.variants, thumbnail = v.thumb,
+                durationSec = v.duration, account = found.user?.let { "@$it" },
+            )
         }
     }
 
@@ -429,6 +442,7 @@ object RedditExtractor : Extractor {
 
         val id = post.optString("id")
         val title = post.optString("title").ifBlank { null }
+        val author = post.optString("author").takeIf { it.isNotBlank() && it != "[deleted]" }
         val thumb = post.optJSONObject("preview")?.optJSONArray("images")?.optJSONObject(0)
             ?.optJSONObject("source")?.optString("url")?.takeIf { it.startsWith("http") }
             ?: post.optString("thumbnail").takeIf { it.startsWith("http") }
@@ -438,7 +452,9 @@ object RedditExtractor : Extractor {
             ?: post.optJSONObject("media")?.optJSONObject("reddit_video")
             ?: post.optJSONObject("preview")?.optJSONObject("reddit_video_preview")
         if (rv != null) {
-            return listOf(Resolved(id, title, redditVideo(rv), thumbnail = thumb, durationSec = rv.optInt("duration", 0).takeIf { it > 0 }))
+            return listOf(
+                Resolved(id, title, redditVideo(rv), thumbnail = thumb, durationSec = rv.optInt("duration", 0).takeIf { it > 0 }, account = author)
+            )
         }
 
         // 2. Galerie (images / GIF animés)
@@ -591,6 +607,7 @@ object YoutubeExtractor : Extractor {
         val errors = ArrayList<String>()
         var title: String? = null
         var duration: Int? = null
+        var author: String? = null
         var availableAt = 0L
         val collected = ArrayList<Variant>()
         for (client in CLIENTS) {
@@ -620,6 +637,7 @@ object YoutubeExtractor : Extractor {
                 }
                 if (title == null) title = details?.optString("title")?.takeIf { it.isNotBlank() }
                 if (duration == null) duration = details?.optString("lengthSeconds")?.toIntOrNull()?.takeIf { it > 0 }
+                if (author == null) author = details?.optString("author")?.takeIf { it.isNotBlank() }
                 val wait = adWaitSeconds(json)
                 if (wait > 0) {
                     availableAt = maxOf(availableAt, System.currentTimeMillis() + wait * 1000L)
@@ -636,7 +654,7 @@ object YoutubeExtractor : Extractor {
         // le suivant est essayé automatiquement (voir Downloader).
         if (collected.isNotEmpty()) {
             return listOf(
-                Resolved(id, title, collected, availableAt, errors, thumbnail = "https://i.ytimg.com/vi/$id/hqdefault.jpg", durationSec = duration)
+                Resolved(id, title, collected, availableAt, errors, thumbnail = "https://i.ytimg.com/vi/$id/hqdefault.jpg", durationSec = duration, account = author)
             )
         }
         val all = errors.joinToString("\n")

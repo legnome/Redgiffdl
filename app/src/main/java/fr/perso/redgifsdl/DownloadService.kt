@@ -134,6 +134,11 @@ class DownloadService : Service() {
                 batch.clear()
             }
         }
+        if (left == 0) {
+            // Rappel : les nouvelles vidéos attendent que tu valides le nom de leur compte
+            val pending = runCatching { Classifier.pendingCount(this) }.getOrDefault(0)
+            if (pending > 0) message += "\n\n📂 $pending vidéo(s) à classer : Bibliothèque › À classer"
+        }
         DownloadState.update {
             status = message
             statusColor = if (success) R.color.ok else R.color.error

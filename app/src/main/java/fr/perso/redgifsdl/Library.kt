@@ -25,7 +25,10 @@ import java.io.OutputStream
 object Library {
 
     /** Nom affiché pour la racine RedGIFs (vidéos téléchargées une par une). */
-    const val SINGLES_LABEL = "Vidéos seules"
+    const val SINGLES_LABEL = "À classer"
+
+    /** Nombre minimal de vidéos d'un même compte pour le regrouper dans Fav. */
+    const val FAV_MIN = 2
 
     private const val PART = ".part"
     private const val LAYOUT_MARKER = ".layout2"
@@ -122,14 +125,118 @@ object Library {
 
     private fun isMedia(f: File) = f.isFile && !f.name.endsWith(PART) && !f.name.startsWith(".")
 
-    /** Clés des fichiers déjà présents dans le dossier (voir [keyOf]). */
+    /**
+     * Clés des fichiers déjà présents (voir [keyOf]). Pour une collection ([folder] non vide) : ceux de son
+     * dossier. Sinon : ceux de TOUTE la bibliothèque, car une vidéo classée par compte ou déplacée dans Fav
+     * n'est plus à la racine du site mais ne doit pas être retéléchargée.
+     */
     fun existingKeys(context: Context, site: Site, folder: String): Set<String> =
-        dir(context, site, folder).listFiles()?.filter(::isMedia)?.mapTo(HashSet()) { keyOf(it.name) } ?: emptySet()
+        if (folder.isEmpty()) allKeys(context)
+        else dir(context, site, folder).listFiles()?.filter(::isMedia)?.mapTo(HashSet()) { keyOf(it.name) } ?: emptySet()
 
-    /** Sites ayant au moins un fichier, dans l'ordre de l'énumération. */
-    fun sites(context: Context): List<SiteEntry> = Site.entries.mapNotNull { site ->
+    fun allKeys(context: Context): Set<String> =
+        root(context).walkTopDown().filter(::isMedia).mapTo(HashSet()) { keyOf(it.name) }
+
+    /** Sites ayant au moins un fichier : Fav d'abord, puis dans l'ordre de l'énumération. */
+    fun sites(context: Context): List<SiteEntry> = Site.entries.sortedBy { it != Site.FAV }.mapNotNull { site ->
         val all = allMedia(siteDir(context, site))
         if (all.isEmpty()) null else SiteEntry(site, all.size, all.first())
+    }
+
+    /** Le site a-t-il des sous-dossiers non vides (collections, comptes) ? */
+    fun hasSubfolders(context: Context, site: Site): Boolean =
+        siteDir(context, site).listFiles()?.any { it.isDirectory && media(it).isNotEmpty() } == true
+
+    // ------------------------------------------------------------------ classement par compte et Fav
+
+    /** Dossier de compte du site : celui qui existe déjà pour ce nom (accents/casse près), sinon un nouveau. */
+    private fun accountFolder(context: Context, parent: File, account: String): File {
+        val k = Names.key(account)
+        parent.listFiles()?.firstOrNull {
+            it.isDirectory && Names.key(it.name) == k && CollectionStore.forFolder(context, it.name) == null
+        }?.let { return it }
+        var name = sanitize(account, 60)
+        if (parent.name != Site.FAV.label && CollectionStore.forFolder(context, name) != null) name = "$name (compte)"
+        return File(parent, name)
+    }
+
+    /** Déplace le fichier (et sa copie censurée, ses zones) dans [targetDir]. @return le fichier à son nouvel emplacement. */
+    private fun moveWithCompanions(context: Context, file: File, targetDir: File): File {
+        if (!targetDir.isDirectory && !targetDir.mkdirs()) throw IOException("Impossible de créer ${targetDir.name}")
+        val src = file.parentFile ?: throw IOException("Dossier introuvable")
+        val base = file.nameWithoutExtension
+        val target = uniqueFile(targetDir, file.name)
+        if (!file.renameTo(target)) throw IOException("Impossible de déplacer ${file.name}")
+        Thumbs.forget(context, file)
+        File(src, ".${file.name}.zones.json").takeIf { it.isFile }?.renameTo(File(targetDir, ".${target.name}.zones.json"))
+        src.listFiles()?.filter { it.isFile && it.name.startsWith("$base - censuré") }?.forEach { c ->
+            val dest = uniqueFile(targetDir, c.name)
+            if (c.renameTo(dest)) Thumbs.forget(context, c)
+        }
+        return target
+    }
+
+    /**
+     * Classe une vidéo de la racine d'un site dans le dossier de son compte (le nom est celui que tu as validé).
+     * @return le fichier à son nouvel emplacement, ou null si ce n'est pas une vidéo à classer.
+     */
+    fun classify(context: Context, file: File, account: String): File? {
+        val (site, folder) = locate(context, file) ?: return null
+        val name = account.trim()
+        if (site == Site.FAV || folder.isNotEmpty() || name.isEmpty()) return null
+        val target = moveWithCompanions(context, file, accountFolder(context, siteDir(context, site), name))
+        LibraryMeta.put(context, keyOf(target.name), site, name, confirmed = true)
+        return target
+    }
+
+    class FavResult(val moved: Int, val folders: Int)
+
+    /**
+     * Regroupe dans Fav/<nom> toutes les vidéos classées (nom validé) dont le compte a au moins [FAV_MIN]
+     * vidéos, tous sites confondus (« Madelaine Rousset » = « madelaine_rousset »). Les fichiers sont déplacés.
+     * Les collections RedGIFs ne sont jamais touchées (seules les vidéos classées par compte le sont).
+     */
+    fun regroupFav(context: Context): FavResult {
+        val meta = LibraryMeta.all(context)
+        val favRoot = siteDir(context, Site.FAV)
+        val favDirs = HashMap<String, File>()
+        val favCount = HashMap<String, Int>()
+        favRoot.listFiles()?.filter { it.isDirectory }?.forEach { d ->
+            favDirs[Names.key(d.name)] = d
+            favCount[Names.key(d.name)] = media(d).size
+        }
+        val outside = LinkedHashMap<String, MutableList<Pair<File, String>>>() // clé de compte -> (fichier, nom d'origine)
+        for (site in Site.entries) {
+            if (site == Site.FAV) continue
+            siteDir(context, site).listFiles()?.filter { it.isDirectory }?.forEach { d ->
+                media(d).forEach { f ->
+                    val info = meta[keyOf(f.name)]
+                    val account = info?.account
+                    if (info != null && info.confirmed && account != null && Names.key(account).isNotEmpty()) {
+                        outside.getOrPut(Names.key(account)) { ArrayList() } += f to account
+                    }
+                }
+            }
+        }
+        var moved = 0
+        val touched = HashSet<String>()
+        for ((k, files) in outside) {
+            if (files.size + (favCount[k] ?: 0) < FAV_MIN) continue
+            val dir = favDirs[k] ?: run {
+                val display = files.groupingBy { it.second }.eachCount().maxByOrNull { it.value }?.key ?: files.first().second
+                File(favRoot, sanitize(display, 60))
+            }
+            for ((f, _) in files) {
+                runCatching { moveWithCompanions(context, f, dir) }.onSuccess { moved++; touched += k }
+            }
+        }
+        // Dossiers de compte laissés vides : supprimés
+        for (site in Site.entries) {
+            siteDir(context, site).listFiles()
+                ?.filter { it.isDirectory && it.list()?.isEmpty() == true && CollectionStore.forFolder(context, it.name) == null }
+                ?.forEach { it.delete() }
+        }
+        return FavResult(moved, touched.size)
     }
 
     /** Taille totale (octets) des fichiers de la bibliothèque, tous sites confondus. */

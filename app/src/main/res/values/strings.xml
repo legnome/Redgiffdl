@@ -16,6 +16,11 @@
     <string name="library">Bibliothèque</string>
     <string name="library_button">Ma bibliothèque</string>
     <string name="apps_title">Applis</string>
+    <string name="regroup">⭐ Regrouper</string>
+    <string name="classify_title">À classer</string>
+    <string name="classify_confirm">Tout valider</string>
+    <string name="classify_confirm_n">Tout valider (%1$d)</string>
+    <string name="classify_hint">Compte, actrice, youtubeur…</string>
     <string name="yt_search_hint">Rechercher un youtubeur</string>
     <string name="yt_search">Chercher</string>
     <string name="yt_favorite">Ajouter à Mes chaînes</string>

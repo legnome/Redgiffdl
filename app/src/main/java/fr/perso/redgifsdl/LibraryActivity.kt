@@ -48,7 +48,7 @@ class LibraryActivity : Activity() {
         folder = intent.getStringExtra(EXTRA_FOLDER)
         title = when {
             site == null -> getString(R.string.library)
-            folder != null && site == Site.REDGIFS -> Library.label(folder!!)
+            folder != null -> Library.label(folder!!)
             else -> site!!.label
         }
         actionBar?.setDisplayHomeAsUpEnabled(true)
@@ -60,8 +60,13 @@ class LibraryActivity : Activity() {
         refresh()
     }
 
-    /** Liste des collections RedGIFs (niveau "dossiers RedGIFs") ? */
+    /** Niveau "dossiers" d'un site : collections RedGIFs, comptes, noms de Fav. */
     private val isRedgifsFolders get() = site == Site.REDGIFS && folder == null
+    private val isFolderLevel: Boolean
+        get() {
+            val s = site ?: return false
+            return folder == null && (s == Site.REDGIFS || s == Site.FAV || Library.hasSubfolders(this, s))
+        }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         // Mise à jour : uniquement pour RedGIFs (toutes les collections, ou celle du dossier ouvert)
@@ -71,6 +76,11 @@ class LibraryActivity : Activity() {
             menu.add(Menu.NONE, MENU_UPDATE, Menu.NONE, getString(R.string.update))
                 .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS or MenuItem.SHOW_AS_ACTION_WITH_TEXT)
         }
+        if (site == null) {
+            // Regroupe dans Fav les comptes déjà classés qui ont au moins 2 vidéos
+            menu.add(Menu.NONE, MENU_REGROUP, Menu.NONE, getString(R.string.regroup))
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM or MenuItem.SHOW_AS_ACTION_WITH_TEXT)
+        }
         return true
     }
 
@@ -78,6 +88,21 @@ class LibraryActivity : Activity() {
         when (item.itemId) {
             android.R.id.home -> {
                 finish()
+                return true
+            }
+            MENU_REGROUP -> {
+                val app = applicationContext
+                Thread {
+                    val r = Library.regroupFav(app)
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            if (r.moved > 0) "Fav : ${r.moved} vidéo(s) déplacée(s) dans ${r.folders} dossier(s)" else "Rien à regrouper",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        if (!isDestroyed) refresh()
+                    }
+                }.start()
                 return true
             }
             MENU_UPDATE -> {
@@ -115,7 +140,7 @@ class LibraryActivity : Activity() {
         val s = site
         when {
             s == null -> showSites()
-            isRedgifsFolders -> showRedgifsFolders()
+            isFolderLevel -> showFolders(s)
             else -> showMedia(s, folder ?: "")
         }
     }
@@ -124,20 +149,32 @@ class LibraryActivity : Activity() {
 
     private fun showSites() {
         val sites = Library.sites(this)
-        showRows(sites.map { e ->
-            Row(e.site.label, "${e.count} fichier(s)", e.cover, onClick = {
-                startActivity(Intent(this, LibraryActivity::class.java).putExtra(EXTRA_SITE, e.site.label))
-            }, onLongClick = null)
-        })
+        val rows = ArrayList<Row>()
+        val pending = Classifier.pendingCount(this)
+        if (pending > 0) {
+            // Nouvelles vidéos dont tu dois valider le compte
+            rows += Row(
+                "📂 À classer ($pending)", "Valide le nom du compte de chaque vidéo", Classifier.unclassified(this).firstOrNull(),
+                onClick = { startActivity(Intent(this, ClassifyActivity::class.java)) }, onLongClick = null,
+            )
+        }
+        sites.forEach { e ->
+            rows += Row(
+                if (e.site == Site.FAV) "⭐ Fav" else e.site.label, "${e.count} fichier(s)", e.cover,
+                onClick = { startActivity(Intent(this, LibraryActivity::class.java).putExtra(EXTRA_SITE, e.site.label)) },
+                onLongClick = null,
+            )
+        }
+        showRows(rows)
     }
 
     // --- Niveau 2 (RedGIFs) : vidéos seules + collections ---
 
-    private fun showRedgifsFolders() {
-        val folders = Library.folders(this, Site.REDGIFS)
+    private fun showFolders(s: Site) {
+        val folders = Library.folders(this, s)
         val linked = CollectionStore.all(this).mapTo(HashSet()) { it.folder }
         showRows(folders.map { fo ->
-            val saved = !fo.isSingles && fo.name in linked
+            val saved = s == Site.REDGIFS && !fo.isSingles && fo.name in linked
             Row(
                 fo.label,
                 "${fo.count} fichier(s)" + if (saved) " · ⟳ lien enregistré" else "",
@@ -145,7 +182,7 @@ class LibraryActivity : Activity() {
                 onClick = {
                     startActivity(
                         Intent(this, LibraryActivity::class.java)
-                            .putExtra(EXTRA_SITE, Site.REDGIFS.label)
+                            .putExtra(EXTRA_SITE, s.label)
                             .putExtra(EXTRA_FOLDER, fo.name)
                     )
                 },
@@ -161,7 +198,7 @@ class LibraryActivity : Activity() {
                 "Supprimer « ${fo.label} » et ses ${fo.count} fichier(s) ?" +
                     (if (saved != null) "\n\nLe lien de la collection sera aussi oublié." else "")
             ) {
-                Library.deleteFolder(this, Site.REDGIFS, fo)
+                Library.deleteFolder(this, site ?: Site.REDGIFS, fo)
                 refresh()
             }
         }
@@ -259,6 +296,7 @@ class LibraryActivity : Activity() {
 
     companion object {
         private const val MENU_UPDATE = 1
+        private const val MENU_REGROUP = 2
         const val EXTRA_SITE = "site"
         const val EXTRA_FOLDER = "folder"
     }
