@@ -183,9 +183,11 @@ object Library {
     fun classify(context: Context, file: File, account: String): File? {
         val (site, folder) = locate(context, file) ?: return null
         val name = account.trim()
-        if (site == Site.FAV || folder.isNotEmpty() || name.isEmpty()) return null
+        // À la racine d'un site ou dans une collection (sinon : déjà classée ou dans Fav)
+        val fromCollection = folder.isNotEmpty() && CollectionStore.forFolder(context, folder) != null
+        if (site == Site.FAV || (folder.isNotEmpty() && !fromCollection) || name.isEmpty()) return null
         val target = moveWithCompanions(context, file, accountFolder(context, siteDir(context, site), name))
-        LibraryMeta.put(context, keyOf(target.name), site, name, confirmed = true)
+        LibraryMeta.put(context, keyOf(target.name), site, name, confirmed = true, origin = folder.takeIf { fromCollection })
         return target
     }
 
@@ -194,7 +196,7 @@ object Library {
     /**
      * Regroupe dans Fav/<nom> toutes les vidéos classées (nom validé) dont le compte a au moins [FAV_MIN]
      * vidéos, tous sites confondus (« Madelaine Rousset » = « madelaine_rousset »). Les fichiers sont déplacés.
-     * Les collections RedGIFs ne sont jamais touchées (seules les vidéos classées par compte le sont).
+     * Seules les vidéos dont tu as validé le compte sont déplacées.
      */
     fun regroupFav(context: Context): FavResult {
         val meta = LibraryMeta.all(context)
@@ -223,7 +225,10 @@ object Library {
         for ((k, files) in outside) {
             if (files.size + (favCount[k] ?: 0) < FAV_MIN) continue
             val dir = favDirs[k] ?: run {
-                val display = files.groupingBy { it.second }.eachCount().maxByOrNull { it.value }?.key ?: files.first().second
+                // Graphie la plus soignée : avec majuscules d'abord (« SweetieFox » plutôt que « sweetiefox »), puis la plus fréquente
+                val display = files.groupingBy { it.second }.eachCount().entries
+                    .sortedWith(compareByDescending<Map.Entry<String, Int>> { e -> e.key.any { it.isUpperCase() } }.thenByDescending { it.value })
+                    .firstOrNull()?.key ?: files.first().second
                 File(favRoot, sanitize(display, 60))
             }
             for ((f, _) in files) {

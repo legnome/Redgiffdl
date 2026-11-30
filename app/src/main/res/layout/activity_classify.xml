@@ -25,6 +25,15 @@
         android:paddingEnd="16dp"
         android:visibility="gone" />
 
+    <!-- Noms qui reviennent dans les titres (« Madelaine Rousset — 14 vidéos ») -->
+    <Button
+        android:id="@+id/classifyNames"
+        style="?android:attr/buttonBarButtonStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textAllCaps="false"
+        android:visibility="gone" />
+
     <ListView
         android:id="@+id/classifyList"
         android:layout_width="match_parent"

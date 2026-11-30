@@ -75,7 +75,7 @@ class Downloader(
             val info = api.collectionInfo(target.user, target.id)
             val saved = CollectionStore.get(context, target.user, target.id)
             val folder = saved?.folder ?: Library.folderFor(info.name)
-            val existing = Library.existingKeys(context, Site.REDGIFS, folder)
+            val existing = (Library.existingKeys(context, Site.REDGIFS, folder) + LibraryMeta.originKeys(context, folder))
             val excluded = saved?.excluded ?: emptySet()
             val items = api.collectionItems(target.user, target.id).map { m ->
                 val key = m.id.lowercase()
@@ -129,7 +129,7 @@ class Downloader(
         listener.onStatus("Connexion à RedGIFs…")
         listener.onProgress(null)
         val folder = Library.folderFor(null)
-        if (id in Library.existingKeys(context, Site.REDGIFS, folder)) {
+        if (id in (Library.existingKeys(context, Site.REDGIFS, folder) + LibraryMeta.originKeys(context, folder))) {
             return Outcome("Déjà dans la bibliothèque (RedGIFs) : rien à faire.", true, "RedGIFs $id : déjà là")
         }
         val media = api.gif(id)
@@ -167,7 +167,7 @@ class Downloader(
 
         // Vérification AVANT téléchargement : ce qui est déjà dans le dossier est ignoré,
         // ainsi que les vidéos que tu as supprimées.
-        val existing = Library.existingKeys(context, Site.REDGIFS, folder)
+        val existing = (Library.existingKeys(context, Site.REDGIFS, folder) + LibraryMeta.originKeys(context, folder))
         val excluded = saved?.excluded ?: emptySet()
         val already = items.filter { it.id.lowercase() in existing }
         val skipped = items.filter { it.id.lowercase() !in existing && it.id.lowercase() in excluded }

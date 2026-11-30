@@ -10,7 +10,8 @@ import java.io.File
  */
 object LibraryMeta {
 
-    data class Info(val site: Site, val account: String?, val confirmed: Boolean)
+    /** [origin] : dossier de collection RedGIFs d'où la vidéo a été sortie (pour ne pas la retélécharger). */
+    data class Info(val site: Site, val account: String?, val confirmed: Boolean, val origin: String? = null)
 
     private val lock = Any()
     private var cache: MutableMap<String, Info>? = null
@@ -27,7 +28,7 @@ object LibraryMeta {
                 for (k in o.keys()) {
                     val v = o.getJSONObject(k)
                     val site = Site.fromLabel(v.optString("site")) ?: continue
-                    map[k] = Info(site, v.optString("account").ifBlank { null }, v.optBoolean("confirmed", false))
+                    map[k] = Info(site, v.optString("account").ifBlank { null }, v.optBoolean("confirmed", false), v.optString("origin").ifBlank { null })
                 }
             }
         }
@@ -38,7 +39,7 @@ object LibraryMeta {
     private fun store(c: Context, map: Map<String, Info>) {
         val o = JSONObject()
         map.forEach { (k, v) ->
-            o.put(k, JSONObject().put("site", v.site.label).put("account", v.account ?: "").put("confirmed", v.confirmed))
+            o.put(k, JSONObject().put("site", v.site.label).put("account", v.account ?: "").put("confirmed", v.confirmed).put("origin", v.origin ?: ""))
         }
         val tmp = File(c.filesDir, "library_meta.json.tmp")
         tmp.writeText(o.toString())
@@ -48,12 +49,17 @@ object LibraryMeta {
     fun get(c: Context, key: String): Info? = synchronized(lock) { load(c)[key] }
 
     /** Enregistre le compte d'une vidéo. Un nom déjà validé n'est jamais remplacé par une suggestion. */
-    fun put(c: Context, key: String, site: Site, account: String?, confirmed: Boolean) = synchronized(lock) {
+    fun put(c: Context, key: String, site: Site, account: String?, confirmed: Boolean, origin: String? = null) = synchronized(lock) {
         val map = load(c)
         val old = map[key]
         if (old != null && old.confirmed && !confirmed) return@synchronized
-        map[key] = Info(site, account?.trim()?.ifBlank { null } ?: old?.account, confirmed)
+        map[key] = Info(site, account?.trim()?.ifBlank { null } ?: old?.account, confirmed, origin ?: old?.origin)
         store(c, map)
+    }
+
+    /** Clés des vidéos sorties d'une collection : à considérer comme déjà téléchargées pour elle. */
+    fun originKeys(c: Context, folder: String): Set<String> = synchronized(lock) {
+        load(c).filter { it.value.origin == folder }.keys.toSet()
     }
 
     fun all(c: Context): Map<String, Info> = synchronized(lock) { HashMap(load(c)) }
