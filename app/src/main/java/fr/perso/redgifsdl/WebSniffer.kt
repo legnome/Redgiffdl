@@ -25,7 +25,8 @@ object WebSniffer {
     @Volatile
     var app: Application? = null
 
-    class Page(val html: String, val urls: List<String>)
+    /** [url] : adresse où le navigateur a fini (après redirections JavaScript), null si inconnue. */
+    class Page(val html: String, val urls: List<String>, val url: String? = null)
 
     private const val PLAY_JS = """(function(){
         try{document.querySelectorAll('video').forEach(function(v){v.muted=true;if(v.play){var p=v.play();if(p&&p.catch)p.catch(function(){});}});
@@ -41,6 +42,7 @@ object WebSniffer {
         val done = CountDownLatch(1)
         val urls = Collections.synchronizedList(ArrayList<String>())
         val html = arrayOfNulls<String>(1)
+        val finalUrl = arrayOfNulls<String>(1)
         val scheduled = AtomicBoolean(false)
         var web: WebView? = null
         main.post {
@@ -66,6 +68,7 @@ object WebSniffer {
                         // Laisse le lecteur s'initialiser, tente la lecture, puis lit la page rendue
                         main.postDelayed({ view.evaluateJavascript(PLAY_JS, null) }, 1500)
                         main.postDelayed({
+                            finalUrl[0] = view.url
                             view.evaluateJavascript("(function(){return document.documentElement.outerHTML})()") { r ->
                                 html[0] = runCatching { JSONTokener(r).nextValue() as? String }.getOrNull()
                                 done.countDown()
@@ -84,6 +87,6 @@ object WebSniffer {
             runCatching { web?.destroy() }
         }
         val seen = synchronized(urls) { urls.toList() }
-        return if (html[0] == null && seen.isEmpty()) null else Page(html[0] ?: "", seen)
+        return if (html[0] == null && seen.isEmpty()) null else Page(html[0] ?: "", seen, finalUrl[0]?.takeIf { it.startsWith("http") })
     }
 }

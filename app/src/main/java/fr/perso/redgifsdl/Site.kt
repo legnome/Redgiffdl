@@ -13,6 +13,7 @@ enum class Site(val label: String) {
     YOUTUBE("YouTube"),
     EPORNER("Eporner"),
     TUBE8("Tube8"),
+    BUNKR("Bunkr"),
     /** n'importe quelle autre page web (extracteur générique) */
     WEB("Web");
 

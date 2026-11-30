@@ -85,6 +85,7 @@ object Extractors {
         Site.YOUTUBE -> YoutubeExtractor
         Site.EPORNER -> EpornerExtractor
         Site.WEB -> GenericExtractor
+        Site.BUNKR -> BunkrExtractor
         Site.FAV -> throw IllegalArgumentException("Fav n'est pas un site de téléchargement")
         Site.REDGIFS -> throw IllegalArgumentException("RedGIFs passe par RedgifsApi")
     }

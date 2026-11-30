@@ -61,13 +61,22 @@ object GenericExtractor : Extractor {
     )
     private val PREVIEW_URL = Regex("""(?i)preview|trailer|teaser|/thumbs?/|vthumb|/vp/|_pv\.|-pv\.""")
 
-    override fun resolve(url: String): List<Resolved> {
-        val first = runCatching { resolve(url, followRefresh = true) }
+    /** Page quelconque : une vidéo, plusieurs vidéos, ou une page de liste de vidéos (studio, actrice…). */
+    override fun resolve(url: String): List<Resolved> = resolveTop(url, allowListing = true)
+
+    /**
+     * Page d'UNE vidéo (ouverte depuis une liste) : on veut le fichier de cette vidéo, jamais une nouvelle liste
+     * (une page de vidéo contient des liens vers d'autres vidéos, qui ne sont pas la sienne).
+     */
+    fun resolveVideo(url: String): List<Resolved> = resolveTop(url, allowListing = false)
+
+    private fun resolveTop(url: String, allowListing: Boolean): List<Resolved> {
+        val first = runCatching { resolve(url, followRefresh = true, allowListing = allowListing) }
         val firstList = first.getOrNull()
         if (firstList != null && firstList.any { !it.preview }) return firstList
         // Page mobile (m.site.com) : le lecteur n'y est pas toujours dans la page ; on essaie la version bureau
         desktopUrl(url)?.let { desktop ->
-            val second = runCatching { resolve(desktop, followRefresh = true) }.getOrNull()
+            val second = runCatching { resolve(desktop, followRefresh = true, allowListing = allowListing) }.getOrNull()
             if (second != null && second.any { !it.preview }) return second
         }
         return firstList ?: throw (first.exceptionOrNull() ?: RedgifsApi.ApiException("Aucune vidéo trouvée sur cette page"))
@@ -80,7 +89,7 @@ object GenericExtractor : Extractor {
         return url.replaceFirst(host, "www." + m.groupValues[1])
     }
 
-    private fun resolve(url: String, followRefresh: Boolean, depth: Int = 0): List<Resolved> {
+    private fun resolve(url: String, followRefresh: Boolean, depth: Int = 0, allowListing: Boolean = true): List<Resolved> {
         // 1. Lien direct ?
         val c = Http.openOk(url, mapOf("Accept" to "text/html,application/xhtml+xml,video/*,*/*;q=0.8"))
         val finalUrl: String
@@ -107,12 +116,15 @@ object GenericExtractor : Extractor {
         }
 
         // Lecture simple du HTML ; si la page n'a pas de vidéo principale, navigateur invisible (JavaScript exécuté)
-        val first = runCatching { analyze(html, finalUrl, followRefresh, emptyList(), depth) }
+        val first = runCatching { analyze(html, finalUrl, followRefresh, emptyList(), depth, allowListing) }
         val firstList = first.getOrNull()
         if (firstList != null && firstList.any { !it.preview }) return firstList
         val page = WebSniffer.load(finalUrl)
         if (page != null) {
-            val second = runCatching { analyze(page.html.ifBlank { html }, finalUrl, false, page.urls, depth) }.getOrNull()
+            // Adresse finale du navigateur : la page a pu rediriger (JavaScript) vers un autre site
+            val second = runCatching {
+                analyze(page.html.ifBlank { html }, page.url ?: finalUrl, false, page.urls, depth, allowListing)
+            }.getOrNull()
             if (second != null && second.any { !it.preview }) return second
         }
         return firstList ?: throw (first.exceptionOrNull() ?: RedgifsApi.ApiException("Aucune vidéo trouvée sur cette page"))
@@ -122,7 +134,9 @@ object GenericExtractor : Extractor {
      * Analyse d'une page : vidéos, aperçus, liste de vidéos (page de studio / d'actrice).
      * [sniffed] : adresses demandées par la page pendant son exécution (navigateur invisible).
      */
-    internal fun analyze(html: String, finalUrl: String, followRefresh: Boolean, sniffed: List<String>, depth: Int = 0): List<Resolved> {
+    internal fun analyze(
+        html: String, finalUrl: String, followRefresh: Boolean, sniffed: List<String>, depth: Int = 0, allowListing: Boolean = true,
+    ): List<Resolved> {
         val doc = Jsoup.parse(html, finalUrl)
         val pageTitle = meta(doc, "og:title") ?: doc.title().takeIf { it.isNotBlank() }
         val pageThumb = metaUrl(doc, "og:image") ?: metaUrl(doc, "twitter:image")
@@ -227,7 +241,7 @@ object GenericExtractor : Extractor {
                 .filter { it.startsWith("http") && !AD_OR_SOCIAL.containsMatchIn(it) && it.substringBefore('#') != finalUrl }
                 .distinct().take(3)
             for (e in embeds) {
-                val r = runCatching { resolve(e, followRefresh = false, depth = depth + 1) }.getOrNull() ?: continue
+                val r = runCatching { resolve(e, followRefresh = false, depth = depth + 1, allowListing = false) }.getOrNull() ?: continue
                 val main = r.filter { !it.preview }
                 if (main.isNotEmpty()) {
                     // Titre et miniature de la page d'origine, plus parlants que ceux de la page embed
@@ -243,14 +257,14 @@ object GenericExtractor : Extractor {
         }
         if (found.isEmpty() && fromDelegates.isEmpty()) {
             // 7b. Page de liste (studio, actrice, chaîne) : les vidéos sont des liens vers d'autres pages
-            listing(doc, finalUrl, html)?.let { return it }
+            if (allowListing) listing(doc, finalUrl, html)?.let { return it }
             // 8. Redirection <meta http-equiv="refresh" content="0; url=…">
             if (followRefresh) {
                 doc.select("meta[http-equiv~=(?i)refresh]").firstOrNull()?.attr("content")
                     ?.let { Regex("""(?i)url\s*=\s*'?([^'"]+)""").find(it)?.groupValues?.get(1) }
                     ?.let { normalize(it, finalUrl) }
                     ?.takeIf { it != finalUrl }
-                    ?.let { return resolve(it, followRefresh = false) }
+                    ?.let { return resolve(it, followRefresh = false, allowListing = allowListing) }
             }
             throw RedgifsApi.ApiException(
                 "Aucune vidéo trouvée sur cette page. Elle est peut-être chargée par JavaScript après l'ouverture, " +
@@ -280,7 +294,13 @@ object GenericExtractor : Extractor {
             }
         }
         // Rien d'autre que des aperçus de vignettes : probablement une page de liste de vidéos
-        if (items.none { !it.preview } && fromDelegates.isEmpty()) listing(doc, finalUrl, html)?.let { return it }
+        if (allowListing && items.none { !it.preview } && fromDelegates.isEmpty()) listing(doc, finalUrl, html)?.let { return it }
+        // Page de vidéo sans vidéo principale (que des aperçus) : message clair avec ce qui a été lu
+        if (!allowListing && items.none { !it.preview } && fromDelegates.isEmpty()) {
+            throw RedgifsApi.ApiException(
+                "Aucune vidéo principale sur cette page (que des aperçus de vignettes).\n(Page lue : ${diagnose(html, doc)})"
+            )
+        }
         return fromDelegates + items
     }
 

@@ -298,9 +298,12 @@ class Downloader(
         listener.onStatus("$label\nOuverture de la page de la vidéo…")
         val target = Links.parse(page) as? Links.Target.Page
             ?: throw RedgifsApi.ApiException("Lien de vidéo non reconnu : $page")
-        val found = RedgifsApi.retrying { Extractors.forSite(target.site).resolve(target.url) }
+        val found = RedgifsApi.retrying {
+            // Page web quelconque : la vidéo de CETTE page (jamais une nouvelle liste de liens)
+            if (target.site == Site.WEB) GenericExtractor.resolveVideo(target.url) else Extractors.forSite(target.site).resolve(target.url)
+        }
         val main = found.firstOrNull { !it.preview && it.variants.isNotEmpty() }
-            ?: throw RedgifsApi.ApiException("Aucune vidéo trouvée sur la page de la vidéo")
+            ?: throw RedgifsApi.ApiException("Aucune vidéo trouvée sur la page de la vidéo (${Http.hostOf(target.url)})")
         // Le titre de la liste et le compte lu dans l'adresse de la page de liste restent prioritaires
         return Resolved(
             main.id, item.title ?: main.title, main.variants, main.availableAt, main.notes,

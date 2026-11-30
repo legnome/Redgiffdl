@@ -66,6 +66,7 @@ object Links {
             isRedditHost(host) -> Site.REDDIT
             youtubeId(url) != null -> Site.YOUTUBE
             host.contains("eporner") && EPORNER_ID.containsMatchIn(path) -> Site.EPORNER
+            Regex("""^bunkr+\.\w+$""").matches(host.removePrefix("app.")) && Regex("""^/[a-z]/[^/?#]+""").containsMatchIn(path) -> Site.BUNKR
             host.contains("tube8") && Regex("""/porn-video/\d+|/\d{5,}/?$""").containsMatchIn(path) -> Site.TUBE8
             // Tout autre lien http(s) : recherche générique des vidéos de la page
             uri.scheme?.lowercase() in setOf("http", "https") -> Site.WEB
