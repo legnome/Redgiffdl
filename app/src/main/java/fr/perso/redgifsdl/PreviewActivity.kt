@@ -101,6 +101,8 @@ class PreviewActivity : Activity() {
                     runOnUiThread {
                         g.label = p.label
                         g.items = p.items
+                        // Mini-clips d'aperçu des vignettes : décochés par défaut
+                        p.items.filter { it.likelyPreview }.forEach { unchecked.add(key(g, it.id)) }
                         probeMissing(g)
                     }
                 } catch (e: Exception) {
@@ -200,13 +202,16 @@ class PreviewActivity : Activity() {
         for (g in groups) {
             rows += Row.GroupHeader(g)
             // Séparation vidéos longues / courtes (reels) / durée inconnue
-            val long = g.items.filter { (it.durationSec ?: -1) > SHORT_MAX }
-            val short = g.items.filter { it.durationSec != null && it.durationSec!! <= SHORT_MAX }
-            val unknown = g.items.filter { it.durationSec == null }
+            val main = g.items.filter { !it.likelyPreview }
+            val previews = g.items.filter { it.likelyPreview }
+            val long = main.filter { (it.durationSec ?: -1) > SHORT_MAX }
+            val short = main.filter { it.durationSec != null && it.durationSec!! <= SHORT_MAX }
+            val unknown = main.filter { it.durationSec == null }
             val sections = listOf(
                 "Vidéos longues" to long,
                 "Courtes / reels (≤ 1 min 30)" to short,
                 "Durée inconnue" to unknown,
+                "Aperçus de vignettes (probablement pas la vidéo de la page)" to previews,
             ).filter { it.second.isNotEmpty() }
             if (sections.size <= 1) {
                 g.items.forEach { rows += Row.Item(g, it) }

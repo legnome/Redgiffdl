@@ -44,9 +44,38 @@ object GenericExtractor : Extractor {
         Regex("""(?s)flowplayer\("[^"]+",\s*\{[^}]+?\}\s*,\s*\{[^}]+?["']?clip["']?\s*:\s*\{\s*["']?url["']?\s*:\s*["']([^"']+)["']"""),
     )
 
-    private class Candidate(val url: String, var thumb: String?, var title: String?, var duration: Int? = null)
+    private class Candidate(
+        val url: String,
+        var thumb: String?,
+        var title: String?,
+        var duration: Int? = null,
+        var preview: Boolean = false,
+    )
 
-    override fun resolve(url: String): List<Resolved> = resolve(url, followRefresh = true)
+    // Mots qui désignent une vignette / un aperçu plutôt que le lecteur principal
+    private val PREVIEW_WORDS = Regex(
+        """(?i)preview|thumb|teaser|hover|related|recommend|suggest|trailer|rollover|similar|miniature|vignette|\bcard\b|\btile\b|video-?item|\bgrid\b"""
+    )
+    private val PREVIEW_URL = Regex("""(?i)preview|trailer|teaser|/thumbs?/|vthumb|/vp/|_pv\.|-pv\.""")
+
+    override fun resolve(url: String): List<Resolved> {
+        val first = runCatching { resolve(url, followRefresh = true) }
+        val firstList = first.getOrNull()
+        if (firstList != null && firstList.any { !it.preview }) return firstList
+        // Page mobile (m.site.com) : le lecteur n'y est pas toujours dans la page ; on essaie la version bureau
+        desktopUrl(url)?.let { desktop ->
+            val second = runCatching { resolve(desktop, followRefresh = true) }.getOrNull()
+            if (second != null && second.any { !it.preview }) return second
+        }
+        return firstList ?: throw (first.exceptionOrNull() ?: RedgifsApi.ApiException("Aucune vidéo trouvée sur cette page"))
+    }
+
+    /** "https://m.site.com/video/1" -> "https://www.site.com/video/1" (null si l'adresse n'est pas mobile). */
+    fun desktopUrl(url: String): String? {
+        val host = runCatching { URI(url).host }.getOrNull() ?: return null
+        val m = Regex("""^(?:m|mobile|touch)\.(.+)$""", RegexOption.IGNORE_CASE).find(host) ?: return null
+        return url.replaceFirst(host, "www." + m.groupValues[1])
+    }
 
     private fun resolve(url: String, followRefresh: Boolean): List<Resolved> {
         // 1. Lien direct ?
@@ -79,28 +108,54 @@ object GenericExtractor : Extractor {
         val pageThumb = metaUrl(doc, "og:image") ?: metaUrl(doc, "twitter:image")
         val found = LinkedHashMap<String, Candidate>()
         /** [trusted] : source sûre d'être une vidéo (balise <video>, VideoObject…), même sans extension. */
-        fun add(raw: String?, thumb: String? = null, title: String? = null, trusted: Boolean = false, duration: Int? = null) {
+        fun add(
+            raw: String?, thumb: String? = null, title: String? = null, trusted: Boolean = false,
+            duration: Int? = null, preview: Boolean = false,
+        ) {
             val u = normalize(raw, finalUrl) ?: return
             val ext = extOf(u)
             if (ext in NOT_VIDEO_EXT) return
             if (!trusted && ext !in VIDEO_EXT && !looksLikeVideo(u)) return
+            val isPreview = preview || PREVIEW_URL.containsMatchIn(u.substringBefore('?'))
             val key = u.substringBefore('#')
             val existing = found[key]
             if (existing == null) {
-                if (found.size < MAX_ITEMS) found[key] = Candidate(u, thumb, title, duration)
+                if (found.size < MAX_ITEMS) found[key] = Candidate(u, thumb, title, duration, isPreview)
             } else {
                 if (existing.thumb == null) existing.thumb = thumb
                 if (existing.title == null) existing.title = title
                 if (existing.duration == null) existing.duration = duration
+                if (!isPreview) existing.preview = false // vue ailleurs comme vidéo principale
             }
+        }
+
+        // 1b. Lecteur KVS (très répandu : xmegadrive et des centaines de "tubes") : adresses signées à décoder
+        for (k in kvsVideos(html, finalUrl)) {
+            add(k.url, k.thumb, k.title, trusted = true)
         }
 
         // 2. Balises HTML5
         for (v in doc.select("video, amp-video, dl8-video, dl8-live-video")) {
             val poster = v.absUrl("poster").ifBlank { null }
-            for (attr in listOf("src", "data-src", "data-video-src", "data-source")) add(v.attr(attr), poster, trusted = true)
+            val isPreview = isPreviewElement(v)
+            for (attr in listOf("src", "data-src", "data-video-src", "data-source")) {
+                add(v.attr(attr), poster, trusted = true, preview = isPreview)
+            }
             for (s in v.select("source")) {
-                add(s.attr("src").ifBlank { s.attr("data-src") }, poster, trusted = true)
+                add(s.attr("src").ifBlank { s.attr("data-src") }, poster, trusted = true, preview = isPreview)
+            }
+        }
+        // 2b. Adresses vidéo dans les attributs de n'importe quel élément (data-video-url, lien "télécharger"…),
+        //     y compris relatives ("/media/x.mp4") que la recherche brute du code source ne voit pas
+        for (el in doc.getAllElements()) {
+            if (el.tagName() in setOf("video", "source", "script", "style", "img")) continue
+            for (a in el.attributes()) {
+                val v = a.value
+                if (v.length < 6 || v.length > 600 || v.contains(' ')) continue
+                val e = extOf(v)
+                if (e in VIDEO_EXT || (a.key.startsWith("data-") && Regex("""(?i)\.(?:mp4|m3u8|webm)(?:[?&#]|$)""").containsMatchIn(v))) {
+                    add(v, el.absUrl("data-poster").ifBlank { el.absUrl("poster") }.ifBlank { null }, preview = isPreviewElement(el))
+                }
             }
         }
         // 3. JSON-LD VideoObject
@@ -153,24 +208,29 @@ object GenericExtractor : Extractor {
             }
             throw RedgifsApi.ApiException(
                 "Aucune vidéo trouvée sur cette page. Elle est peut-être chargée par JavaScript après l'ouverture, " +
-                    "ou protégée (connexion, DRM)."
+                    "ou protégée (connexion, DRM).\n(Page lue : ${diagnose(html, doc)})"
             )
         }
 
         val headers = mapOf("Referer" to finalUrl)
-        val list = found.values.toList()
+        // Vidéos de la page d'abord, aperçus (mini-clips des vignettes) à la fin
+        val list = found.values.sortedBy { it.preview }
         val pageDuration = htmlDuration(html)
+        val mainCount = list.count { !it.preview }
         val items = list.mapIndexed { i, cand ->
             // Plusieurs vidéos : numéro en tête (sinon coupé par les "…" et toutes les lignes se ressemblent)
             val title = cand.title ?: when {
+                cand.preview -> "Aperçu ${i - mainCount + 1}" + (pageTitle?.let { " — $it" } ?: "")
                 list.size == 1 -> pageTitle
+                mainCount == 1 -> pageTitle
                 else -> "Vidéo ${i + 1}" + (pageTitle?.let { " — $it" } ?: "")
             } ?: fileTitle(cand.url)
             // Miniature / durée de la page seulement si une seule vidéo (sinon trompeuses)
-            val thumb = cand.thumb ?: pageThumb.takeIf { list.size == 1 }
-            val duration = cand.duration ?: pageDuration.takeIf { list.size == 1 }
+            val single = list.size == 1 || (mainCount == 1 && !cand.preview)
+            val thumb = cand.thumb ?: pageThumb.takeIf { single }
+            val duration = cand.duration ?: pageDuration.takeIf { single }
             resolved(cand.url, title, thumb, headers).let {
-                Resolved(it.id, it.title, it.variants, it.availableAt, it.notes, it.thumbnail, duration)
+                Resolved(it.id, it.title, it.variants, it.availableAt, it.notes, it.thumbnail, duration, cand.preview)
             }
         }
         return fromDelegates + items
@@ -190,6 +250,110 @@ object GenericExtractor : Extractor {
     private fun direct(url: String, headers: Map<String, String>?, title: String?, thumb: String?): Resolved {
         val ext = extOf(url).takeIf { it in setOf("mp4", "m4v", "webm", "mov") } ?: "mp4"
         return Resolved(idOf(url), title, listOf(Variant(heightOf(url), Plan.Direct(url, headers ?: emptyMap(), ext))), thumbnail = thumb)
+    }
+
+    // ------------------------------------------------------------------ lecteur KVS
+
+    class KvsVideo(val url: String, val thumb: String?, val title: String?, val label: String?)
+
+    /**
+     * Lecteur KVS (Kernel Video Sharing, "kt_player") : les vidéos sont dans `var flashvars = {…}`
+     * (video_url, video_alt_url2…, license_code). Les adresses "function/0/…" ont un hachage mélangé
+     * à partir du code de licence : même algorithme que _kvs_get_real_url de yt-dlp.
+     */
+    fun kvsVideos(html: String, pageUrl: String): List<KvsVideo> {
+        if (!html.contains("kt_player", ignoreCase = true) && !html.contains("license_code")) return emptyList()
+        val start = Regex("""var\s+flashvars\s*=\s*\{""").find(html)?.range?.last ?: return emptyList()
+        // Objet entre accolades (guillemets respectés)
+        var depth = 0
+        var quote = 0.toChar()
+        var end = -1
+        var i = start
+        while (i < html.length) {
+            val c = html[i]
+            if (quote != 0.toChar()) {
+                if (c == '\\') i++ else if (c == quote) quote = 0.toChar()
+            } else when (c) {
+                '\'', '"' -> quote = c
+                '{' -> depth++
+                '}' -> if (--depth == 0) { end = i; break }
+            }
+            i++
+        }
+        if (end < 0) return emptyList()
+        val body = html.substring(start, end + 1)
+        val vars = LinkedHashMap<String, String>() // ordre de la page conservé (video_url avant les alternatives)
+        Regex("""['"]?(\w+)['"]?\s*:\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)")""").findAll(body).forEach { m ->
+            vars.putIfAbsent(m.groupValues[1], (m.groups[2]?.value ?: m.groups[3]?.value ?: "").replace("\\/", "/"))
+        }
+        val license = vars["license_code"] ?: ""
+        val thumb = vars["preview_url"]?.let { normalize(it, pageUrl) }
+        val title = vars["video_title"]?.let(Http::decodeEntities)?.ifBlank { null }
+        return vars.keys.filter { Regex("""^video_(?:url|alt_url\d*)$""").matches(it) }.mapNotNull { key ->
+            val raw = vars[key] ?: return@mapNotNull null
+            if (!raw.contains("/get_file/") && !Regex("""(?i)\.(?:mp4|m3u8|webm)""").containsMatchIn(raw)) return@mapNotNull null
+            val real = runCatching { kvsRealUrl(raw, license) }.getOrNull() ?: return@mapNotNull null
+            KvsVideo(real, thumb, title, vars["${key}_text"])
+        }
+    }
+
+    fun kvsLicenseToken(licenseCode: String): List<Int> {
+        val lc = licenseCode.replace("$", "")
+        val values = lc.map { it.digitToInt() }
+        val mod = lc.replace('0', '1')
+        val center = mod.length / 2
+        val front = java.math.BigInteger(mod.substring(0, center + 1))
+        val back = java.math.BigInteger(mod.substring(center))
+        val m = front.subtract(back).abs().multiply(java.math.BigInteger.valueOf(4)).toString().take(center + 1)
+        return m.flatMapIndexed { index, ch -> (0 until 4).map { off -> (values[index + off] + ch.digitToInt()) % 10 } }
+    }
+
+    fun kvsRealUrl(videoUrl: String, licenseCode: String): String {
+        if (!videoUrl.startsWith("function/0/")) return videoUrl
+        val raw = videoUrl.removePrefix("function/0/")
+        val m = Regex("""^(https?://[^/]+)(/[^?#]*)(.*)$""").find(raw) ?: return raw
+        val token = kvsLicenseToken(licenseCode)
+        val parts = m.groupValues[2].split('/').toMutableList()
+        if (token.size < 32 || parts.size < 4 || parts[3].length < 32) return raw
+        val hash = parts[3].take(32)
+        val indices = IntArray(32) { it }
+        var accum = 0
+        for (src in 31 downTo 0) {
+            accum += token[src]
+            val dest = (src + accum) % 32
+            val t = indices[src]; indices[src] = indices[dest]; indices[dest] = t
+        }
+        parts[3] = indices.joinToString("") { hash[it].toString() } + parts[3].substring(32)
+        return m.groupValues[1] + parts.joinToString("/") + m.groupValues[3]
+    }
+
+    // ------------------------------------------------------------------ aperçus et diagnostic
+
+    /** Mini-clip d'une vignette plutôt que le lecteur de la page ? */
+    private fun isPreviewElement(el: org.jsoup.nodes.Element): Boolean {
+        if (el.hasAttr("controls")) return false
+        var e: org.jsoup.nodes.Element? = el
+        var depth = 0
+        while (e != null && depth < 5) {
+            if (PREVIEW_WORDS.containsMatchIn(e.className() + " " + e.id())) return true
+            e = e.parent()
+            depth++
+        }
+        // Clip muet qui boucle tout seul, sans contrôles : typique d'un aperçu au survol
+        return el.hasAttr("muted") && (el.hasAttr("loop") || el.hasAttr("autoplay"))
+    }
+
+    private fun diagnose(html: String, doc: Document): String {
+        val raw = html.replace("\\/", "/")
+        return listOf(
+            "${html.length / 1024} Ko",
+            "${doc.select("video").size} balise(s) video",
+            "${Regex("""(?i)\.mp4""").findAll(raw).count()} mp4",
+            "${Regex("""(?i)\.m3u8""").findAll(raw).count()} m3u8",
+            "${doc.select("iframe").size} iframe(s)",
+            if (html.contains("kt_player")) "lecteur KVS" else null,
+            if (Regex("""(?i)captcha|cloudflare|just a moment|verify you are human|age.?verif""").containsMatchIn(html)) "page de protection/vérification" else null,
+        ).filterNotNull().joinToString(", ")
     }
 
     // ------------------------------------------------------------------ utilitaires (testés sur PC)

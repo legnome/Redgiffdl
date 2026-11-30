@@ -53,6 +53,8 @@ class Downloader(
         val probeUrl: String? = null,
         val probeHeaders: Map<String, String> = emptyMap(),
         val probeIsHls: Boolean = false,
+        /** probablement un mini-clip d'aperçu, pas la vidéo de la page : décoché par défaut */
+        val likelyPreview: Boolean = false,
     )
 
     class Preview(val label: String, val items: List<PreviewItem>)
@@ -114,6 +116,7 @@ class Downloader(
                             else -> emptyMap()
                         },
                         probeIsHls = plan is Plan.Hls,
+                        likelyPreview = r.preview,
                     )
                 },
             )

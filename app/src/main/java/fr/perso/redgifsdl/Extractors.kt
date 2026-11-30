@@ -20,6 +20,8 @@ class Resolved(
     val thumbnail: String? = null,
     /** durée en secondes, si le site la donne */
     val durationSec: Int? = null,
+    /** probablement un mini-clip d'aperçu (vignette de vidéo associée) et non la vidéo de la page */
+    val preview: Boolean = false,
 )
 
 /** Durée ISO 8601 ("PT1H2M3S", "PT45.5S") -> secondes. */
