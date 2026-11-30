@@ -18,7 +18,26 @@ class Resolved(
     val notes: List<String> = emptyList(),
     /** miniature (aperçu avant téléchargement) */
     val thumbnail: String? = null,
+    /** durée en secondes, si le site la donne */
+    val durationSec: Int? = null,
 )
+
+/** Durée ISO 8601 ("PT1H2M3S", "PT45.5S") -> secondes. */
+internal fun isoDuration(s: String?): Int? {
+    val m = Regex("""^P(?:\d+D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$""").find(s?.trim() ?: return null) ?: return null
+    val (h, mi, se) = m.destructured
+    if (h.isEmpty() && mi.isEmpty() && se.isEmpty()) return null
+    return (h.toIntOrNull() ?: 0) * 3600 + (mi.toIntOrNull() ?: 0) * 60 + (se.toDoubleOrNull()?.toInt() ?: 0)
+}
+
+/** Durée depuis les balises meta (og:video:duration, video:duration, itemprop=duration) ou le JSON-LD. */
+internal fun htmlDuration(html: String): Int? {
+    Regex("""<meta[^>]+(?:property|name)=["'](?:og:video:duration|video:duration|og:duration)["'][^>]+content=["'](\d+)["']""")
+        .find(html)?.let { return it.groupValues[1].toIntOrNull() }
+    Regex("""itemprop=["']duration["'][^>]+content=["'](P[^"']+)["']""").find(html)?.let { return isoDuration(it.groupValues[1]) }
+    Regex(""""duration"\s*:\s*"(P[^"]+)"""").find(html)?.let { return isoDuration(it.groupValues[1]) }
+    return null
+}
 
 /** Contenu de la balise <meta property="og:image"> (miniature de la page). */
 internal fun ogImage(html: String): String? =
@@ -54,7 +73,7 @@ interface Extractor {
 object Extractors {
     fun forSite(site: Site): Extractor = when (site) {
         Site.XVIDEOS, Site.XNXX -> XvideosExtractor
-        Site.PORNHUB -> PornhubExtractor
+        Site.PORNHUB, Site.TUBE8 -> PornhubExtractor
         Site.TWITTER -> TwitterExtractor
         Site.REDDIT -> RedditExtractor
         Site.YOUTUBE -> YoutubeExtractor
@@ -112,7 +131,7 @@ object XvideosExtractor : Extractor {
             err("Aucune vidéo trouvée sur la page (vidéo supprimée, privée, ou page de vérification d'âge)")
         }
         val thumb = js(html, "setThumbUrl169") ?: js(html, "setThumbUrl") ?: ogImage(html)
-        return listOf(Resolved(id, title, Extractors.sorted(variants), thumbnail = thumb))
+        return listOf(Resolved(id, title, Extractors.sorted(variants), thumbnail = thumb, durationSec = htmlDuration(html)))
     }
 }
 
@@ -128,17 +147,30 @@ object PornhubExtractor : Extractor {
     )
 
     override fun resolve(url: String): List<Resolved> {
-        val html = Http.getText(url, HEADERS)
-        val viewkey = Regex("""viewkey=([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1) ?: err("Lien Pornhub sans viewkey")
+        // Même lecteur sur les sites du groupe Aylo : Pornhub (…?viewkey=…) et Tube8 (/porn-video/<id>/)
+        val siteName = if (URI(url).host?.contains("tube8") == true) "Tube8" else "Pornhub"
+        val html = try {
+            Http.getText(url, HEADERS)
+        } catch (e: RedgifsApi.HttpError) {
+            if (e.code in setOf(403, 451)) err(blockedMessage(siteName) + " (HTTP ${e.code})")
+            throw e
+        }
+        val viewkey = Regex("""viewkey=([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1)
+            ?: Regex("""/porn-video/(\d+)""").find(url)?.groupValues?.get(1)
+            ?: Regex("""/(\d{5,})/?(?:[?#]|$)""").find(url)?.groupValues?.get(1)
+            ?: err("Lien $siteName sans identifiant de vidéo")
         val title = Regex("""<meta property="og:title" content="([^"]*)"""").find(html)?.groupValues?.get(1)
             ?.let(Http::decodeEntities)
 
         val defs = mediaDefinitions(html) ?: run {
-            val blocked = listOf("not available in your country", "pas disponible dans votre pays", "age verification", "vérification de l'âge")
-                .any { html.contains(it, ignoreCase = true) }
+            val blocked = listOf(
+                "not available in your country", "pas disponible dans votre pays", "age verification",
+                "vérification de l'âge", "aylo", "restricted", "suspendu", "blocked",
+            ).any { html.contains(it, ignoreCase = true) }
             err(
-                if (blocked) "Pornhub bloque cette vidéo depuis ton pays / sans vérification d'âge (essaie avec un VPN)"
-                else "Aucune vidéo trouvée sur la page Pornhub (supprimée, privée ou page modifiée)"
+                if (blocked) blockedMessage(siteName)
+                else "Aucune vidéo trouvée sur la page $siteName (supprimée, privée ou page modifiée). " +
+                    "Si tu es en France, ces sites bloquent l'accès : essaie avec un VPN."
             )
         }
 
@@ -167,8 +199,14 @@ object PornhubExtractor : Extractor {
         val sorted = variants.sortedWith(
             compareByDescending<Variant> { it.height ?: -1 }.thenBy { if (it.plan is Plan.Direct) 0 else 1 }
         )
-        return listOf(Resolved(viewkey, title, sorted, thumbnail = ogImage(html)))
+        val duration = Regex(""""video_duration"\s*:\s*"?(\d+)""").find(html)?.groupValues?.get(1)?.toIntOrNull()
+            ?: htmlDuration(html)
+        return listOf(Resolved(viewkey, title, sorted, thumbnail = ogImage(html), durationSec = duration))
     }
+
+    private fun blockedMessage(site: String) =
+        "$site (groupe Aylo, comme Pornhub, YouPorn et RedTube) bloque l'accès depuis la France " +
+            "(loi sur la vérification d'âge) : essaie avec un VPN"
 
     /** Extrait le tableau JSON "mediaDefinitions" (comptage des crochets). */
     internal fun mediaDefinitions(html: String): JSONArray? {
@@ -209,7 +247,7 @@ object PornhubExtractor : Extractor {
  */
 object TwitterExtractor : Extractor {
 
-    private class Vid(val variants: List<Variant>, val thumb: String?)
+    private class Vid(val variants: List<Variant>, val thumb: String?, val duration: Int? = null)
     private class Found(val text: String?, val user: String?, val videos: List<Vid>)
 
     override fun resolve(url: String): List<Resolved> {
@@ -222,7 +260,7 @@ object TwitterExtractor : Extractor {
 
         val title = listOfNotNull(found.user?.let { "@$it" }, found.text?.take(60)).joinToString(" ").ifBlank { null }
         return found.videos.mapIndexed { i, v ->
-            Resolved(if (found.videos.size > 1) "$id-${i + 1}" else id, title, v.variants, thumbnail = v.thumb)
+            Resolved(if (found.videos.size > 1) "$id-${i + 1}" else id, title, v.variants, thumbnail = v.thumb, durationSec = v.duration)
         }
     }
 
@@ -249,7 +287,10 @@ object TwitterExtractor : Extractor {
             val m = details.optJSONObject(i) ?: return@mapNotNull null
             if (m.optString("type") !in setOf("video", "animated_gif")) return@mapNotNull null
             mp4Variants(m.optJSONObject("video_info")?.optJSONArray("variants")).takeIf { it.isNotEmpty() }
-                ?.let { Vid(it, m.optString("media_url_https").takeIf { u -> u.startsWith("http") }) }
+                ?.let {
+                    val ms = m.optJSONObject("video_info")?.optLong("duration_millis", 0) ?: 0
+                    Vid(it, m.optString("media_url_https").takeIf { u -> u.startsWith("http") }, (ms / 1000).toInt().takeIf { d -> d > 0 })
+                }
         }
         return Found(json.optString("text").ifBlank { null }, json.optJSONObject("user")?.optString("screen_name"), videos)
     }
@@ -266,7 +307,7 @@ object TwitterExtractor : Extractor {
                 val h = minOf(v.optInt("width", 0), v.optInt("height", 0)).takeIf { it > 0 }
                 listOf(Variant(h, Plan.Direct(u)))
             }
-            Vid(list, v.optString("thumbnail_url").takeIf { it.startsWith("http") })
+            Vid(list, v.optString("thumbnail_url").takeIf { it.startsWith("http") }, v.optDouble("duration", 0.0).toInt().takeIf { it > 0 })
         }
         return Found(tweet.optString("text").ifBlank { null }, tweet.optJSONObject("author")?.optString("screen_name"), videos)
     }
@@ -280,7 +321,10 @@ object TwitterExtractor : Extractor {
             val u = m.optString("url").takeIf { it.startsWith("http") } ?: return@mapNotNull null
             val size = m.optJSONObject("size")
             val h = size?.let { minOf(it.optInt("width", 0), it.optInt("height", 0)) }?.takeIf { it > 0 }
-            Vid(listOf(Variant(h, Plan.Direct(u))), m.optString("thumbnail_url").takeIf { it.startsWith("http") })
+            Vid(
+                listOf(Variant(h, Plan.Direct(u))), m.optString("thumbnail_url").takeIf { it.startsWith("http") },
+                (m.optLong("duration_millis", 0) / 1000).toInt().takeIf { it > 0 },
+            )
         }
         return Found(json.optString("text").ifBlank { null }, json.optString("user_screen_name").ifBlank { null }, videos)
     }
@@ -349,15 +393,33 @@ object RedditExtractor : Extractor {
         val host = URI(u).host?.lowercase() ?: ""
         // Liens courts (redd.it, v.redd.it, /r/x/s/…) : suivre la redirection jusqu'au post
         if (host == "redd.it" || host == "v.redd.it" || Regex("""/s/[A-Za-z0-9]+""").containsMatchIn(URI(u).path ?: "")) {
-            u = Http.finalUrl(u, HEADERS)
+            u = runCatching { Http.finalUrl(u, HEADERS) }.getOrDefault(u)
+            if (URI(u).path?.contains("/comments/") != true) {
+                // Redirection non suivie (page HTML intermédiaire) : on cherche le lien du post dans la page
+                val page = runCatching { Http.getText(url, HEADERS) }.getOrDefault("")
+                postPath(page)?.let { u = "https://www.reddit.com$it" }
+            }
         }
         val path = URI(u).path?.trimEnd('/') ?: err("Lien Reddit invalide")
-        if (!path.contains("/comments/")) err("Ce lien Reddit n'est pas un post (il faut un lien …/comments/…)")
-        val json = try {
-            JSONArray(Http.getText("https://www.reddit.com$path.json?raw_json=1", HEADERS))
-        } catch (e: RedgifsApi.HttpError) {
-            if (e.code == 403 || e.code == 429) err("Reddit refuse la requête (HTTP ${e.code}) : réessaie plus tard")
-            throw e
+        if (!path.contains("/comments/")) err("Ce lien Reddit n'est pas un post (il faut un lien …/comments/… ou un lien de partage)")
+        val errors = ArrayList<String>()
+        val postId = Regex("""/comments/([a-z0-9]+)""").find(path)?.groupValues?.get(1)
+        val json = listOfNotNull(
+            "https://www.reddit.com$path.json?raw_json=1",
+            "https://old.reddit.com$path.json?raw_json=1",
+            postId?.let { "https://www.reddit.com/comments/$it.json?raw_json=1" },
+        ).firstNotNullOfOrNull { api ->
+            try {
+                JSONArray(Http.getText(api, HEADERS))
+            } catch (e: Exception) {
+                errors += (if (e is RedgifsApi.HttpError) "HTTP ${e.code}" else e.javaClass.simpleName)
+                null
+            }
+        } ?: run {
+            // Dernier recours : la vidéo directement dans la page du post (lecteur Reddit, flux HLS)
+            runCatching { GenericExtractor.resolve("https://www.reddit.com$path/") }.getOrNull()
+                ?.takeIf { it.isNotEmpty() }?.let { return it }
+            err("Reddit refuse l'accès à ce post (${errors.distinct().joinToString(", ")}). Réessaie plus tard, ou vérifie dans le navigateur que le post existe toujours.")
         }
         var post = json.getJSONObject(0).getJSONObject("data").getJSONArray("children")
             .getJSONObject(0).getJSONObject("data")
@@ -373,7 +435,9 @@ object RedditExtractor : Extractor {
         val rv = post.optJSONObject("secure_media")?.optJSONObject("reddit_video")
             ?: post.optJSONObject("media")?.optJSONObject("reddit_video")
             ?: post.optJSONObject("preview")?.optJSONObject("reddit_video_preview")
-        if (rv != null) return listOf(Resolved(id, title, redditVideo(rv), thumbnail = thumb))
+        if (rv != null) {
+            return listOf(Resolved(id, title, redditVideo(rv), thumbnail = thumb, durationSec = rv.optInt("duration", 0).takeIf { it > 0 }))
+        }
 
         // 2. Galerie (images / GIF animés)
         if (post.optBoolean("is_gallery")) {
@@ -415,6 +479,10 @@ object RedditExtractor : Extractor {
 
     private fun extOf(url: String, default: String) =
         url.substringBefore('?').substringAfterLast('.', default).lowercase().takeIf { it.length in 2..4 } ?: default
+
+    /** Chemin "/r/…/comments/…" trouvé dans une page Reddit (lien canonique, permalien…). */
+    internal fun postPath(html: String): String? =
+        Regex("""(?:https://(?:www|old|new)\.reddit\.com)?(/r/[A-Za-z0-9_]+/comments/[a-z0-9]+(?:/[^"'\s<>?#]*)?)""").find(html)?.groupValues?.get(1)
 
     private fun redditVideo(rv: JSONObject): List<Variant> {
         val fallback = rv.optString("fallback_url").takeIf { it.startsWith("http") }
@@ -520,6 +588,7 @@ object YoutubeExtractor : Extractor {
         val session = runCatching { openSession(id) }.getOrElse { Session(null, null) }
         val errors = ArrayList<String>()
         var title: String? = null
+        var duration: Int? = null
         var availableAt = 0L
         val collected = ArrayList<Variant>()
         for (client in CLIENTS) {
@@ -548,6 +617,7 @@ object YoutubeExtractor : Extractor {
                     break
                 }
                 if (title == null) title = details?.optString("title")?.takeIf { it.isNotBlank() }
+                if (duration == null) duration = details?.optString("lengthSeconds")?.toIntOrNull()?.takeIf { it > 0 }
                 val wait = adWaitSeconds(json)
                 if (wait > 0) {
                     availableAt = maxOf(availableAt, System.currentTimeMillis() + wait * 1000L)
@@ -563,7 +633,9 @@ object YoutubeExtractor : Extractor {
         // Formats de toutes les applis qui ont répondu : si l'un est refusé (403) au téléchargement,
         // le suivant est essayé automatiquement (voir Downloader).
         if (collected.isNotEmpty()) {
-            return listOf(Resolved(id, title, collected, availableAt, errors, thumbnail = "https://i.ytimg.com/vi/$id/hqdefault.jpg"))
+            return listOf(
+                Resolved(id, title, collected, availableAt, errors, thumbnail = "https://i.ytimg.com/vi/$id/hqdefault.jpg", durationSec = duration)
+            )
         }
         val all = errors.joinToString("\n")
         err(
@@ -803,7 +875,7 @@ object EpornerExtractor : Extractor {
         }
         val variants = variantsFrom(json.optJSONObject("sources") ?: err("Eporner : aucune source vidéo"), headers)
         if (variants.isEmpty()) err("Eporner : aucun format téléchargeable")
-        return listOf(Resolved(id, title, variants, thumbnail = ogImage(html)))
+        return listOf(Resolved(id, title, variants, thumbnail = ogImage(html), durationSec = htmlDuration(html)))
     }
 
     /** yt-dlp calc_hash : chaque bloc de 8 caractères hexadécimaux -> base 36 (0-9a-z), concaténés. */

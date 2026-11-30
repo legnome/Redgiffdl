@@ -38,11 +38,21 @@ class Downloader(
     class PreviewItem(
         val id: String,
         val title: String,
-        val thumbnail: String?,
+        /** adresse de la miniature, ou "frame:<url>" pour une image extraite de la vidéo (voir PreviewActivity) */
+        var thumbnail: String?,
         /** qualité qui sera téléchargée, ex. "1080p" (null = inconnue) */
         val quality: String?,
         /** déjà dans la bibliothèque (ou exclu d'une collection) : sera ignoré */
         val skipped: String?,
+        /** durée en secondes (null = inconnue) */
+        var durationSec: Int? = null,
+        /**
+         * Fichier à "sonder" si la miniature ou la durée manquent : on lit alors une image et la durée
+         * dans la vidéo elle-même (MP4 : MediaMetadataRetriever ; HLS : durée de la playlist).
+         */
+        val probeUrl: String? = null,
+        val probeHeaders: Map<String, String> = emptyMap(),
+        val probeIsHls: Boolean = false,
     )
 
     class Preview(val label: String, val items: List<PreviewItem>)
@@ -54,7 +64,9 @@ class Downloader(
             val already = target.id in Library.existingKeys(context, Site.REDGIFS, "")
             Preview(
                 "RedGIFs",
-                listOf(PreviewItem(m.id.lowercase(), m.fileName, m.thumbnail, quality(m), if (already) "déjà téléchargée" else null)),
+                listOf(
+                    PreviewItem(m.id.lowercase(), m.fileName, m.thumbnail, quality(m), if (already) "déjà téléchargée" else null, m.durationSec),
+                ),
             )
         }
         is Links.Target.RedgifsCollection -> {
@@ -72,6 +84,7 @@ class Downloader(
                         in excluded -> "exclue (supprimée par toi)"
                         else -> null
                     },
+                    m.durationSec,
                 )
             }
             Preview("Collection « ${info.name} »", items)
@@ -82,10 +95,25 @@ class Downloader(
             Preview(
                 Links.describe(target),
                 items.map { r ->
-                    val h = runCatching { Extractors.pick(r.variants, quality).height }.getOrNull()
+                    val v = runCatching { Extractors.pick(r.variants, quality) }.getOrNull()
+                    val plan = v?.plan
                     PreviewItem(
-                        r.id.lowercase(), r.title ?: r.id, r.thumbnail, h?.let { "${it}p" },
+                        r.id.lowercase(), r.title ?: r.id, r.thumbnail, v?.height?.let { "${it}p" },
                         if (r.id.lowercase() in existing) "déjà téléchargée" else null,
+                        r.durationSec,
+                        probeUrl = when (plan) {
+                            is Plan.Direct -> plan.url.takeIf { plan.ext in setOf("mp4", "m4v", "webm", "mov") }
+                            is Plan.Split -> plan.videoUrl
+                            is Plan.Hls -> plan.url
+                            else -> null
+                        },
+                        probeHeaders = when (plan) {
+                            is Plan.Direct -> plan.headers
+                            is Plan.Split -> plan.headers
+                            is Plan.Hls -> plan.headers
+                            else -> emptyMap()
+                        },
+                        probeIsHls = plan is Plan.Hls,
                     )
                 },
             )

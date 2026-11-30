@@ -26,11 +26,27 @@ object RemoteThumbs {
         }
         cache.get(url)?.let { view.setImageBitmap(it); return }
         view.setImageDrawable(null)
+        if (url.startsWith(FRAME)) return // image extraite d'une vidéo : arrive par put()
         executor.execute {
             val bmp = runCatching { fetch(url) }.getOrNull() ?: return@execute
             cache.put(url, bmp)
             main.post { if (view.tag == url) view.setImageBitmap(bmp) }
         }
+    }
+
+    /** Préfixe des miniatures extraites d'une vidéo (pas d'adresse à télécharger). */
+    const val FRAME = "frame:"
+
+    fun put(key: String, bitmap: Bitmap) {
+        cache.put(key, bitmap)
+    }
+
+    /** Réduit une image (ex. extraite d'une vidéo) à la taille des miniatures. */
+    fun shrink(src: Bitmap): Bitmap {
+        val side = maxOf(src.width, src.height)
+        if (side <= MAX_SIDE) return src
+        val r = MAX_SIDE.toFloat() / side
+        return Bitmap.createScaledBitmap(src, (src.width * r).toInt().coerceAtLeast(1), (src.height * r).toInt().coerceAtLeast(1), true)
     }
 
     private fun fetch(url: String): Bitmap? {

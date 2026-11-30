@@ -44,7 +44,7 @@ object GenericExtractor : Extractor {
         Regex("""(?s)flowplayer\("[^"]+",\s*\{[^}]+?\}\s*,\s*\{[^}]+?["']?clip["']?\s*:\s*\{\s*["']?url["']?\s*:\s*["']([^"']+)["']"""),
     )
 
-    private class Candidate(val url: String, var thumb: String?, var title: String?)
+    private class Candidate(val url: String, var thumb: String?, var title: String?, var duration: Int? = null)
 
     override fun resolve(url: String): List<Resolved> = resolve(url, followRefresh = true)
 
@@ -79,7 +79,7 @@ object GenericExtractor : Extractor {
         val pageThumb = metaUrl(doc, "og:image") ?: metaUrl(doc, "twitter:image")
         val found = LinkedHashMap<String, Candidate>()
         /** [trusted] : source sûre d'être une vidéo (balise <video>, VideoObject…), même sans extension. */
-        fun add(raw: String?, thumb: String? = null, title: String? = null, trusted: Boolean = false) {
+        fun add(raw: String?, thumb: String? = null, title: String? = null, trusted: Boolean = false, duration: Int? = null) {
             val u = normalize(raw, finalUrl) ?: return
             val ext = extOf(u)
             if (ext in NOT_VIDEO_EXT) return
@@ -87,10 +87,11 @@ object GenericExtractor : Extractor {
             val key = u.substringBefore('#')
             val existing = found[key]
             if (existing == null) {
-                if (found.size < MAX_ITEMS) found[key] = Candidate(u, thumb, title)
+                if (found.size < MAX_ITEMS) found[key] = Candidate(u, thumb, title, duration)
             } else {
                 if (existing.thumb == null) existing.thumb = thumb
                 if (existing.title == null) existing.title = title
+                if (existing.duration == null) existing.duration = duration
             }
         }
 
@@ -108,7 +109,7 @@ object GenericExtractor : Extractor {
             runCatching { videoObjects(s.data()) }.getOrDefault(emptyList()).forEach { o ->
                 val thumb = thumbOf(o.opt("thumbnailUrl"))
                 val name = o.optString("name").ifBlank { null }
-                add(o.optString("contentUrl"), thumb, name, trusted = true)
+                add(o.optString("contentUrl"), thumb, name, trusted = true, duration = isoDuration(o.optString("duration")))
                 o.optString("embedUrl").takeIf { it.startsWith("http") }?.let { delegates += it }
             }
         }
@@ -158,14 +159,19 @@ object GenericExtractor : Extractor {
 
         val headers = mapOf("Referer" to finalUrl)
         val list = found.values.toList()
+        val pageDuration = htmlDuration(html)
         val items = list.mapIndexed { i, cand ->
+            // Plusieurs vidéos : numéro en tête (sinon coupé par les "…" et toutes les lignes se ressemblent)
             val title = cand.title ?: when {
                 list.size == 1 -> pageTitle
-                else -> listOfNotNull(pageTitle, "(${i + 1})").joinToString(" ")
+                else -> "Vidéo ${i + 1}" + (pageTitle?.let { " — $it" } ?: "")
             } ?: fileTitle(cand.url)
-            // Miniature de la page seulement si une seule vidéo (sinon elle serait trompeuse)
+            // Miniature / durée de la page seulement si une seule vidéo (sinon trompeuses)
             val thumb = cand.thumb ?: pageThumb.takeIf { list.size == 1 }
-            resolved(cand.url, title, thumb, headers)
+            val duration = cand.duration ?: pageDuration.takeIf { list.size == 1 }
+            resolved(cand.url, title, thumb, headers).let {
+                Resolved(it.id, it.title, it.variants, it.availableAt, it.notes, it.thumbnail, duration)
+            }
         }
         return fromDelegates + items
     }

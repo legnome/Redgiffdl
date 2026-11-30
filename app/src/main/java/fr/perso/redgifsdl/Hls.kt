@@ -63,6 +63,21 @@ object Hls {
         return result.sortedWith(compareByDescending<Variant> { it.height ?: 0 }.thenByDescending { it.bandwidth })
     }
 
+    /** Durée (s) d'un flux HLS : somme des #EXTINF de la playlist (maître : une de ses variantes). */
+    fun durationSec(url: String, headers: Map<String, String>): Int? {
+        var text = Http.getText(url, headers)
+        if (isMaster(text)) {
+            val v = parseVariants(url, text).lastOrNull() ?: return null // la plus légère suffit
+            text = Http.getText(v.url, headers)
+        }
+        return parseDuration(text)
+    }
+
+    fun parseDuration(playlist: String): Int? {
+        val total = Regex("""#EXTINF:\s*([0-9.]+)""").findAll(playlist).sumOf { it.groupValues[1].toDoubleOrNull() ?: 0.0 }
+        return if (total > 0) Math.round(total).toInt() else null
+    }
+
     private class Segment(val url: String, val range: LongRange?, val key: Key?, val sequence: Long)
     private class Key(val uri: String, val iv: ByteArray?)
 
