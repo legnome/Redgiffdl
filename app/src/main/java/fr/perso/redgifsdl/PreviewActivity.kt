@@ -210,7 +210,7 @@ class PreviewActivity : Activity() {
             val sections = listOf(
                 "Vidéos longues" to long,
                 "Courtes / reels (≤ 1 min 30)" to short,
-                "Durée inconnue" to unknown,
+                "Images et durée inconnue" to unknown,
                 "Aperçus de vignettes (probablement pas la vidéo de la page)" to previews,
             ).filter { it.second.isNotEmpty() }
             if (sections.size <= 1) {

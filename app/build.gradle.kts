@@ -22,8 +22,8 @@ android {
         applicationId = "fr.perso.redgifsdl"
         minSdk = 26
         targetSdk = 37
-        versionCode = 27
-        versionName = "7.2"
+        versionCode = 28
+        versionName = "7.3"
 
         // ONNX Runtime embarque du code natif : uniquement les téléphones ARM 64 bits (tous les récents),
         // pour ne pas alourdir l'APK de 3 autres architectures.

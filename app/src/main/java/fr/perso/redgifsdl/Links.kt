@@ -18,7 +18,11 @@ object Links {
     fun describe(t: Target): String = when (t) {
         is Target.RedgifsSingle -> "RedGIFs"
         is Target.RedgifsCollection -> "Collection RedGIFs"
-        is Target.Page -> if (t.site == Site.WEB) "Page " + (runCatching { URI(t.url).host }.getOrNull() ?: t.url) else t.site.label
+        is Target.Page -> when {
+            t.site == Site.WEB -> "Page " + (runCatching { URI(t.url).host }.getOrNull() ?: t.url)
+            t.site == Site.TWITTER && twitterHandle(t.url) != null -> "X · @${twitterHandle(t.url)} (compte)"
+            else -> t.site.label
+        }
     }
 
     /** Toutes les URL présentes dans un texte (ponctuation finale retirée). */
@@ -62,7 +66,7 @@ object Links {
             host.contains("xvideos") && path.contains("/video") -> Site.XVIDEOS
             host.contains("xnxx") && path.contains("/video") -> Site.XNXX
             host.contains("pornhub") && (uri.query ?: "").contains("viewkey=") -> Site.PORNHUB
-            isTwitterHost(host) && TWEET_ID.containsMatchIn(path) -> Site.TWITTER
+            isTwitterHost(host) && (TWEET_ID.containsMatchIn(path) || twitterHandle(url) != null) -> Site.TWITTER
             isRedditHost(host) -> Site.REDDIT
             youtubeId(url) != null -> Site.YOUTUBE
             host.contains("eporner") && EPORNER_ID.containsMatchIn(path) -> Site.EPORNER
@@ -95,6 +99,21 @@ object Links {
 
     /** Eporner : /hd-porn/<id>/titre/, /embed/<id>, /video-<id>/titre/ */
     val EPORNER_ID = Regex("""^/(?:(?:hd-porn|embed)/|video-)(\w+)""")
+
+    private val TW_RESERVED = setOf(
+        "home", "explore", "search", "i", "settings", "notifications", "messages", "compose", "hashtag", "intent", "share",
+        "login", "signup", "tos", "privacy", "about", "download", "jobs", "status", "users", "account", "oauth", "logout",
+        "who_to_follow", "lists", "topics", "communities", "premium", "verified",
+    )
+
+    /** Pseudo d'un lien de COMPTE X/Twitter (x.com/pseudo, /media, /with_replies, /videos), sinon null. */
+    fun twitterHandle(url: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase()?.removePrefix("www.")?.removePrefix("m.")?.removePrefix("mobile.") ?: return null
+        if (!isTwitterHost(host)) return null
+        val m = Regex("""^/([A-Za-z0-9_]{1,15})(?:/(?:media|with_replies|videos|highlights))?/?$""").find(uri.path ?: "") ?: return null
+        return m.groupValues[1].takeIf { it.lowercase() !in TW_RESERVED }
+    }
 
     val TWEET_ID = Regex("""/status(?:es)?/(\d+)""")
 

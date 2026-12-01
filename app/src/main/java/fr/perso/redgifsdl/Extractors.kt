@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
+import java.net.URLEncoder
 
 /** Ce qu'un extracteur trouve sur une page : une ou plusieurs vidéos, chacune en plusieurs qualités. */
 class Resolved(
@@ -260,25 +261,71 @@ object PornhubExtractor : Extractor {
  */
 object TwitterExtractor : Extractor {
 
-    private class Vid(val variants: List<Variant>, val thumb: String?, val duration: Int? = null)
-    private class Found(val text: String?, val user: String?, val videos: List<Vid>)
+    internal class Vid(val variants: List<Variant>, val thumb: String?, val duration: Int? = null)
 
+    /** Un post avec ses médias ([media] : vidéos / GIF d'abord, puis images, dans le même ordre partout). */
+    internal class Found(val text: String?, val user: String?, val media: List<Vid>, val id: String = "")
+
+    private const val MAX_ACCOUNT_MEDIA = 150
+
+    /**
+     * Un post (vidéos, GIF, images) ou un compte (liste de ses médias, à cocher dans l'aperçu).
+     * Post : API "syndication" de X (tweets intégrés, sans compte), puis fxtwitter, puis vxtwitter.
+     * Compte : API « médias d'un profil » d'FxEmbed (api.fxtwitter.com/2/profile/<pseudo>/media), puis la page
+     * publique d'intégration de la timeline (syndication.twitter.com).
+     */
     override fun resolve(url: String): List<Resolved> {
-        val id = Links.TWEET_ID.find(URI(url).path ?: "")?.groupValues?.get(1) ?: err("Lien Twitter sans identifiant de tweet")
-        val errors = ArrayList<String>()
-        val found = listOf(::syndication, ::fxtwitter, ::vxtwitter).firstNotNullOfOrNull { source ->
-            runCatching { source(id) }.onFailure { errors += it.message ?: it.javaClass.simpleName }.getOrNull()
-                ?.takeIf { it.videos.isNotEmpty() }
-        } ?: err("Aucune vidéo trouvée dans ce tweet (tweet supprimé, privé, ou sans vidéo)")
+        val tweetId = Links.TWEET_ID.find(URI(url).path ?: "")?.groupValues?.get(1)
+        if (tweetId != null) return tweet(tweetId)
+        val handle = Links.twitterHandle(url) ?: err("Lien X/Twitter non reconnu (ni un post, ni un compte)")
+        return account(handle)
+    }
 
-        val title = listOfNotNull(found.user?.let { "@$it" }, found.text?.take(60)).joinToString(" ").ifBlank { null }
-        return found.videos.mapIndexed { i, v ->
+    private fun tweet(id: String): List<Resolved> {
+        val found = listOf(::syndication, ::fxtwitter, ::vxtwitter).firstNotNullOfOrNull { source ->
+            runCatching { source(id) }.getOrNull()?.takeIf { it.media.isNotEmpty() }
+        } ?: err("Aucune vidéo ni image trouvée dans ce post (supprimé, privé, ou sans média)")
+        return resolvedOf(found)
+    }
+
+    private fun account(handle: String): List<Resolved> {
+        val errors = ArrayList<String>()
+        val founds = listOf(::fxProfile, ::syndicationProfile).firstNotNullOfOrNull { source ->
+            runCatching { source(handle) }.onFailure { errors += it.message ?: it.javaClass.simpleName }.getOrNull()
+                ?.takeIf { f -> f.isNotEmpty() }
+        } ?: err(
+            "Aucun média trouvé sur @$handle : compte privé, sans vidéo ni image, ou X refuse la lecture sans connexion." +
+                (if (errors.isNotEmpty()) "\n(" + errors.distinct().joinToString(" ; ") + ")" else "")
+        )
+        val seen = HashSet<String>()
+        return founds.flatMap { resolvedOf(it) }.filter { seen.add(it.id) }.take(MAX_ACCOUNT_MEDIA)
+    }
+
+    /** Un post -> un élément par média (identifiant : id du post, suivi de -1, -2… s'il y a plusieurs médias). */
+    private fun resolvedOf(f: Found): List<Resolved> {
+        val text = f.text?.replace(Regex("""https?://t\.co/\S+"""), "")?.replace(Regex("""\s+"""), " ")?.trim()?.take(60)
+        val title = listOfNotNull(f.user?.let { "@$it" }, text?.ifBlank { null }).joinToString(" ").ifBlank { null }
+        return f.media.mapIndexed { i, v ->
             Resolved(
-                if (found.videos.size > 1) "$id-${i + 1}" else id, title, v.variants, thumbnail = v.thumb,
-                durationSec = v.duration, account = found.user?.let { "@$it" },
+                if (f.media.size > 1) "${f.id}-${i + 1}" else f.id, title, v.variants, thumbnail = v.thumb,
+                durationSec = v.duration, account = f.user?.let { "@$it" },
             )
         }
     }
+
+    // ------------------------------------------------------------------ images
+
+    /** Image en taille d'origine (pbs.twimg.com : ?name=orig). */
+    fun photoOriginal(url: String): String =
+        if (url.contains("pbs.twimg.com/media/") && !url.contains("name=")) url.substringBefore('?') + "?name=orig" else url
+
+    private fun photoVid(url: String): Vid {
+        val ext = GenericExtractor.extOf(url.substringBefore('?')).takeIf { it in setOf("jpg", "jpeg", "png", "webp") } ?: "jpg"
+        val thumb = if (url.contains("pbs.twimg.com/media/") && !url.contains("name=")) url.substringBefore('?') + "?name=small" else url
+        return Vid(listOf(Variant(null, Plan.Direct(photoOriginal(url), ext = ext))), thumb)
+    }
+
+    // ------------------------------------------------------------------ un post
 
     private fun heightFromUrl(u: String): Int? =
         Regex("""/(\d{2,4})x(\d{2,4})/""").find(u)?.let { minOf(it.groupValues[1].toInt(), it.groupValues[2].toInt()) }
@@ -295,26 +342,40 @@ object TwitterExtractor : Extractor {
         return list.sortedByDescending { it.first }.map { Variant(heightFromUrl(it.second), Plan.Direct(it.second)) }
     }
 
+    /** Médias au format "legacy" de X (syndication, timeline intégrée) : vidéos / GIF puis images. */
+    private fun legacyVids(details: JSONArray?): List<Vid> {
+        val videos = ArrayList<Vid>()
+        val photos = ArrayList<Vid>()
+        if (details == null) return emptyList()
+        for (i in 0 until details.length()) {
+            val m = details.optJSONObject(i) ?: continue
+            when (m.optString("type")) {
+                "video", "animated_gif" -> {
+                    val vi = m.optJSONObject("video_info")
+                    val variants = mp4Variants(vi?.optJSONArray("variants")).takeIf { it.isNotEmpty() } ?: continue
+                    val ms = vi?.optLong("duration_millis", 0) ?: 0
+                    videos += Vid(variants, m.optString("media_url_https").takeIf { u -> u.startsWith("http") }, (ms / 1000).toInt().takeIf { d -> d > 0 })
+                }
+                "photo" -> m.optString("media_url_https").takeIf { it.startsWith("http") }?.let { photos += photoVid(it) }
+            }
+        }
+        return videos + photos
+    }
+
     private fun syndication(id: String): Found {
         val token = syndicationToken(id)
         val json = JSONObject(Http.getText("https://cdn.syndication.twimg.com/tweet-result?id=$id&lang=fr&token=$token"))
-        val details = json.optJSONArray("mediaDetails") ?: JSONArray()
-        val videos = (0 until details.length()).mapNotNull { i ->
-            val m = details.optJSONObject(i) ?: return@mapNotNull null
-            if (m.optString("type") !in setOf("video", "animated_gif")) return@mapNotNull null
-            mp4Variants(m.optJSONObject("video_info")?.optJSONArray("variants")).takeIf { it.isNotEmpty() }
-                ?.let {
-                    val ms = m.optJSONObject("video_info")?.optLong("duration_millis", 0) ?: 0
-                    Vid(it, m.optString("media_url_https").takeIf { u -> u.startsWith("http") }, (ms / 1000).toInt().takeIf { d -> d > 0 })
-                }
-        }
-        return Found(json.optString("text").ifBlank { null }, json.optJSONObject("user")?.optString("screen_name"), videos)
+        return Found(
+            json.optString("text").ifBlank { null }, json.optJSONObject("user")?.optString("screen_name"),
+            legacyVids(json.optJSONArray("mediaDetails")), id,
+        )
     }
 
     private fun fxtwitter(id: String): Found {
         val tweet = JSONObject(Http.getText("https://api.fxtwitter.com/status/$id")).optJSONObject("tweet")
             ?: err("fxtwitter : tweet introuvable")
-        val arr = tweet.optJSONObject("media")?.optJSONArray("videos") ?: JSONArray()
+        val media = tweet.optJSONObject("media")
+        val arr = media?.optJSONArray("videos") ?: JSONArray()
         val videos = (0 until arr.length()).mapNotNull { i ->
             val v = arr.optJSONObject(i) ?: return@mapNotNull null
             val fromVariants = mp4Variants(v.optJSONArray("variants"))
@@ -325,24 +386,117 @@ object TwitterExtractor : Extractor {
             }
             Vid(list, v.optString("thumbnail_url").takeIf { it.startsWith("http") }, v.optDouble("duration", 0.0).toInt().takeIf { it > 0 })
         }
-        return Found(tweet.optString("text").ifBlank { null }, tweet.optJSONObject("author")?.optString("screen_name"), videos)
+        val pa = media?.optJSONArray("photos") ?: JSONArray()
+        val photos = (0 until pa.length()).mapNotNull { i ->
+            pa.optJSONObject(i)?.optString("url")?.takeIf { it.startsWith("http") }?.let(::photoVid)
+        }
+        return Found(tweet.optString("text").ifBlank { null }, tweet.optJSONObject("author")?.optString("screen_name"), videos + photos, id)
     }
 
     private fun vxtwitter(id: String): Found {
         val json = JSONObject(Http.getText("https://api.vxtwitter.com/Twitter/status/$id"))
         val arr = json.optJSONArray("media_extended") ?: JSONArray()
-        val videos = (0 until arr.length()).mapNotNull { i ->
-            val m = arr.optJSONObject(i) ?: return@mapNotNull null
-            if (m.optString("type") !in setOf("video", "gif")) return@mapNotNull null
-            val u = m.optString("url").takeIf { it.startsWith("http") } ?: return@mapNotNull null
-            val size = m.optJSONObject("size")
-            val h = size?.let { minOf(it.optInt("width", 0), it.optInt("height", 0)) }?.takeIf { it > 0 }
-            Vid(
-                listOf(Variant(h, Plan.Direct(u))), m.optString("thumbnail_url").takeIf { it.startsWith("http") },
-                (m.optLong("duration_millis", 0) / 1000).toInt().takeIf { it > 0 },
+        val videos = ArrayList<Vid>()
+        val photos = ArrayList<Vid>()
+        for (i in 0 until arr.length()) {
+            val m = arr.optJSONObject(i) ?: continue
+            val u = m.optString("url").takeIf { it.startsWith("http") } ?: continue
+            when (m.optString("type")) {
+                "video", "gif" -> {
+                    val size = m.optJSONObject("size")
+                    val h = size?.let { minOf(it.optInt("width", 0), it.optInt("height", 0)) }?.takeIf { it > 0 }
+                    videos += Vid(
+                        listOf(Variant(h, Plan.Direct(u))), m.optString("thumbnail_url").takeIf { it.startsWith("http") },
+                        (m.optLong("duration_millis", 0) / 1000).toInt().takeIf { it > 0 },
+                    )
+                }
+                "image" -> photos += photoVid(u)
+            }
+        }
+        return Found(json.optString("text").ifBlank { null }, json.optString("user_screen_name").ifBlank { null }, videos + photos, id)
+    }
+
+    // ------------------------------------------------------------------ un compte
+
+    /** API « médias d'un profil » d'FxEmbed : 100 posts par page, 3 pages au plus (cursor.bottom). */
+    private fun fxProfile(handle: String): List<Found> {
+        val out = ArrayList<Found>()
+        var cursor: String? = null
+        for (page in 0 until 3) {
+            val q = "count=100" + (cursor?.let { "&cursor=" + URLEncoder.encode(it, "UTF-8") } ?: "")
+            val json = JSONObject(Http.getText("https://api.fxtwitter.com/2/profile/${URLEncoder.encode(handle, "UTF-8")}/media?$q"))
+            val results = json.optJSONArray("results") ?: break
+            if (results.length() == 0) break
+            for (i in 0 until results.length()) results.optJSONObject(i)?.let { st -> statusFound(st)?.let { out += it } }
+            cursor = json.optJSONObject("cursor")?.optString("bottom")?.takeIf { it.isNotBlank() && it != "null" } ?: break
+            if (out.sumOf { it.media.size } >= MAX_ACCOUNT_MEDIA) break
+        }
+        return out
+    }
+
+    /** Un post de la réponse FxEmbed v2 (champ media : videos[], photos[]). */
+    internal fun statusFound(st: JSONObject): Found? {
+        val id = st.optString("id").takeIf { it.isNotBlank() } ?: return null
+        val media = st.optJSONObject("media") ?: return null
+        val vids = ArrayList<Vid>()
+        val videos = media.optJSONArray("videos")
+        for (i in 0 until (videos?.length() ?: 0)) videos?.optJSONObject(i)?.let { v2Video(it) }?.let { vids += it }
+        val photos = media.optJSONArray("photos")
+        for (i in 0 until (photos?.length() ?: 0)) {
+            val ph = photos?.optJSONObject(i) ?: continue
+            val url = ph.optString("url").takeIf { it.startsWith("http") } ?: continue
+            val gif = ph.optString("transcode_url").takeIf { ph.optString("type") == "gif" && it.startsWith("http") }
+            vids += if (gif != null) Vid(listOf(Variant(null, Plan.Direct(gif))), url) else photoVid(url)
+        }
+        if (vids.isEmpty()) return null
+        val text = st.optString("text").ifBlank { null }
+        return Found(text, st.optJSONObject("author")?.optString("screen_name")?.ifBlank { null }, vids, id)
+    }
+
+    private fun v2Video(v: JSONObject): Vid? {
+        val formats = v.optJSONArray("formats")
+        val mp4 = ArrayList<Triple<Int?, Long, Pair<String, Boolean>>>() // hauteur, débit, (adresse, h264 ?)
+        for (i in 0 until (formats?.length() ?: 0)) {
+            val f = formats?.optJSONObject(i) ?: continue
+            val u = f.optString("url").takeIf { it.startsWith("http") } ?: continue
+            if (f.optString("container") != "mp4" && !u.contains(".mp4")) continue
+            val h = minOf(f.optInt("width", 0), f.optInt("height", 0)).takeIf { it > 0 }
+            mp4 += Triple(h, f.optLong("bitrate", 0), u to (f.optString("codec").let { it.isEmpty() || it == "h264" }))
+        }
+        // Une variante par hauteur : H.264 d'abord (lu partout), sinon le meilleur débit
+        val variants = mp4.groupBy { it.first }.values.map { g -> g.sortedWith(compareByDescending<Triple<Int?, Long, Pair<String, Boolean>>> { it.third.second }.thenByDescending { it.second }).first() }
+            .sortedByDescending { it.first ?: -1 }.map { Variant(it.first, Plan.Direct(it.third.first)) }
+            .ifEmpty {
+                val u = v.optString("url").takeIf { it.startsWith("http") } ?: return null
+                listOf(Variant(minOf(v.optInt("width", 0), v.optInt("height", 0)).takeIf { it > 0 }, Plan.Direct(u)))
+            }
+        return Vid(variants, v.optString("thumbnail_url").takeIf { it.startsWith("http") }, v.optDouble("duration", 0.0).toInt().takeIf { it > 0 })
+    }
+
+    /** Repli : timeline intégrée publique (syndication.twitter.com), données dans __NEXT_DATA__. */
+    private fun syndicationProfile(handle: String): List<Found> {
+        val html = Http.getText("https://syndication.twitter.com/srv/timeline-profile/screen-name/${URLEncoder.encode(handle, "UTF-8")}?showReplies=false")
+        val data = Regex("""<script id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL).find(html)?.groupValues?.get(1)
+            ?: err("timeline publique indisponible")
+        return parseSyndicationTimeline(JSONObject(data))
+    }
+
+    internal fun parseSyndicationTimeline(root: JSONObject): List<Found> {
+        val entries = root.optJSONObject("props")?.optJSONObject("pageProps")?.optJSONObject("timeline")?.optJSONArray("entries")
+            ?: return emptyList()
+        val out = ArrayList<Found>()
+        for (i in 0 until entries.length()) {
+            val t = entries.optJSONObject(i)?.optJSONObject("content")?.optJSONObject("tweet") ?: continue
+            if (t.has("retweeted_status")) continue // reposts : pas des médias du compte
+            val id = t.optString("id_str").takeIf { it.isNotBlank() } ?: continue
+            val media = legacyVids((t.optJSONObject("extended_entities") ?: t.optJSONObject("entities"))?.optJSONArray("media"))
+            if (media.isEmpty()) continue
+            out += Found(
+                t.optString("full_text").ifBlank { t.optString("text") }.ifBlank { null },
+                t.optJSONObject("user")?.optString("screen_name")?.ifBlank { null }, media, id,
             )
         }
-        return Found(json.optString("text").ifBlank { null }, json.optString("user_screen_name").ifBlank { null }, videos)
+        return out
     }
 
     /** Jeton exigé par l'API syndication : ((id / 1e15) * π).toString(36) sans les 0 ni le point (calcul JavaScript). */
